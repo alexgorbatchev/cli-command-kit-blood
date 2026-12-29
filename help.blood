@@ -1,0 +1,266 @@
+namespace cli_command_kit
+
+/// Supplemental information specific to a command. The key is its native command ID.
+pub struct HelpInfo {
+    summary: str = "",
+    details: str = "",
+    quickstart: Vec<str> = [],
+}
+
+pub struct HelpOptions {
+    /// A human terminal width in cells; use terminal_width() to honor COLUMNS.
+    width: u64 = 100,
+    catalog: Map<cli.CmdId, HelpInfo> = Map.new(),
+}
+
+pub fn terminal_width() -> u64 needs { std.sys.Env } {
+    let width = std.sys.Env.var("COLUMNS") ?? ""
+    try {
+        let n = std.num.parse_u64(width.trim())?
+        if n > 0 { n } else { 100 }
+    } catch { std.Malformed { .. } | std.Overflow {} => 100 }
+}
+
+struct Child {
+    id: cli.CmdId,
+    name: str,
+}
+
+/// CmdId is opaque in Blood 0.0.25. Obtain IDs through the native append API, whose
+/// order matches Spec.cmds. A name-only visibility lookup cannot distinguish two
+/// commands named "list" under different parents.
+fn hidden_ids(spec: cli.Spec) -> Set<cli.CmdId> {
+    let hidden: Set<cli.CmdId> = Set.new()
+    let mirror = cli.root("", "")
+    for i in 1..spec.cmds.len() {
+        let id = cli.sub(mut mirror, cli.ROOT_CMD, "", "")
+        if spec.cmds[i].hidden { let _ = hidden.insert(id) }
+    }
+    hidden
+}
+
+fn children(app: App, parent: cli.CmdId, level: cli.HelpLevel) -> Vec<Child> {
+    let result: Vec<Child> = []
+    let seen: Set<cli.CmdId> = Set.new()
+    for cmd in app.spec.cmds {
+        if cmd.name.len == 0 { continue }
+        if app.spec.find_child(parent, cmd.name) is .Some(id) {
+            if app.spec.command_name(id) == cmd.name && (level == .All || !app.hidden.contains(id)) && seen.insert(id) {
+                result.push(Child { id, name: cmd.name.clone() })
+            }
+        }
+    }
+    result
+}
+
+fn help_command(app: App, parent: cli.CmdId, usage: str) -> Option<cli.CmdId> {
+    if cli.usage(app.spec, parent) == usage { return .Some(parent) }
+    for child in children(app, parent, .All) {
+        let found = help_command(app, child.id, usage)
+        if found.is_some() { return found }
+    }
+    .None
+}
+
+/// Reuse native help on stdout and native parsing diagnostics on stderr.
+/// A renderer that works with native Specs can call render_help independently.
+pub fn usage_response(app: App, usage: cli.Usage, mode: Mode, help: HelpOptions) -> Response {
+    match usage.kind {
+        .Help { level } => {
+            if help_command(app, cli.ROOT_CMD, usage.usage) is .Some(cmd) {
+                return success(render_help(app, cmd, level, mode, help))
+            }
+            // Preserve native text if a custom matcher supplies no command identity.
+            success("${help_alert(app, mode)}${usage.message}")
+        },
+        .Error { err } => parser_error(app.spec, err, mode),
+        _ => success(usage.message),
+    }
+}
+
+fn parser_error(spec: cli.Spec, err: cli.ParseError, mode: Mode) -> Response {
+    let text = if mode == .Agent {
+        cli.render_error(spec, err, .Compact { prefix: "ERR" })
+    } else {
+        cli.render_error(spec, err, spec.error_style)
+    }
+    Response { text: line_ending(text), code: 2 }
+}
+
+fn help_alert(app: App, mode: Mode) -> str {
+    if mode == .Agent && app.skill.is_some() {
+        let name = app.spec.command_name(cli.ROOT_CMD)
+        "ALERT: Agents must read `AGENT=1 $name skill` before using this tool.\n"
+    } else {
+        ""
+    }
+}
+
+struct HelpParts {
+    about: str,
+    usage: str,
+    commands: str,
+    reference: str,
+}
+
+/// Blood's argument sections retain their native layout. Read the command section
+/// after the usage block, where the native renderer puts it, even if the about
+/// text itself includes a paragraph titled "Commands:".
+fn help_parts(spec: cli.Spec, cmd: cli.CmdId, page: str) -> Option<HelpParts> {
+    let usage = cli.usage(spec, cmd)
+    if cmd == cli.ROOT_CMD && spec.usage_lines.len() > 0 {
+        let lines = std.text.join(spec.usage_lines, "\n       ")
+        usage = "Usage: $lines"
+    }
+    let block = "$usage\n"
+    let start: u64 = 0
+    if !page.starts_with(block) {
+        let .Ok(index) = try page.find("\n\n$block") else { return .None }
+        start = index + 2
+    }
+    let about = page[..start].clone()
+    let rest = page[start + block.len..]
+    let heading = "\nCommands:\n"
+    if !rest.starts_with(heading) {
+        return .Some(HelpParts { about, usage, commands: "", reference: rest.clone() })
+    }
+    let rows = rest[heading.len..]
+    try {
+        let pair = std.text.split_once(rows, "\n\n")?
+        .Some(HelpParts { about, usage, commands: pair.before.clone(), reference: "\n${pair.after}" })
+    } catch {
+        std.NotFound {} => .Some(HelpParts { about, usage, commands: rows.clone(), reference: "" }),
+    }
+}
+
+/// With wrapping disabled, native command rows delimit an alias label and its
+/// description with at least two spaces. Leave the canonical name as a fallback.
+fn child_label(rows: str, name: str) -> str {
+    for line in rows.lines() {
+        if line.starts_with("  $name, ") {
+            let row = line[2..]
+            return try {
+                std.text.split_once(row, "  ")?.before.clone()
+            } catch { std.NotFound {} => row.trim_end() }
+        }
+    }
+    name.clone()
+}
+
+fn tree_rows(app: App, cmd: cli.CmdId, level: cli.HelpLevel, opts: HelpOptions,
+             mode: Mode, prefix: str, mut out: str) {
+    let items = children(app, cmd, level)
+    if items.len() == 0 { return }
+    let spec = cli.with_wrap(app.spec.clone(), 0)
+    let rows = if help_parts(spec, cmd, cli.help(spec, cmd, level)) is .Some(page) { page.commands } else { "" }
+    for i in 0..items.len() {
+        let child = items[i]
+        let last = i + 1 == items.len()
+        let summary = command_summary(spec, child.id, level, opts)
+        let label = child_label(rows, child.name)
+        if mode == .Agent {
+            out.push("$prefix- ")
+            out.push(label)
+            if summary.len > 0 { out.push(": $summary") }
+            out.push("\n")
+            tree_rows(app, child.id, level, opts, mode, "$prefix  ", mut out)
+        } else {
+            let branch = if last { "╰─ " } else { "├─ " }
+            let rail = if last { "   " } else { "│  " }
+            tree_line("$prefix$branch$label", "$prefix$rail", summary, opts.width, mut out)
+            tree_rows(app, child.id, level, opts, mode, "$prefix$rail", mut out)
+        }
+    }
+}
+
+fn command_summary(spec: cli.Spec, id: cli.CmdId, level: cli.HelpLevel, opts: HelpOptions) -> str {
+    if opts.catalog.get_cloned(id) is .Some(info) && info.summary.len > 0 {
+        return compact_line(info.summary)
+    }
+    if help_parts(spec, id, cli.help(spec, id, level)) is .Some(page) {
+        return compact_line(page.about)
+    }
+    ""
+}
+
+fn tree_line(label: str, rail: str, summary: str, width: u64, mut out: str) {
+    out.push(label)
+    if summary.len == 0 {
+        out.push("\n")
+        return
+    }
+    let label_width = std.text.str_width(label)
+    let rail_width = std.text.str_width(rail)
+    let column = 30
+    let inline_row = label_width + 2 <= column && (width == 0 || column + 20 <= width)
+    let description_column = if inline_row { column } else { rail_width + 2 }
+    let continuation = "$rail${std.text.repeat(" ", description_column - rail_width)}"
+    if inline_row { out.push(std.text.repeat(" ", column - label_width)) }
+    else { out.push("\n$continuation") }
+    let cells = description_column
+    for word in std.text.split_whitespace(summary) {
+        let word_width = std.text.str_width(word)
+        if cells > description_column {
+            if width > 0 && cells + 1 + word_width > width {
+                out.push("\n$continuation")
+                cells = description_column
+            } else {
+                out.push(" ")
+                cells = cells + 1
+            }
+        }
+        out.push(word)
+        cells = cells + word_width
+    }
+    out.push("\n")
+}
+
+/// Render the entire visible command inventory and the native reference for a selected command.
+/// Agent width is always unbounded and agent output carries the full native descriptions.
+pub fn render_help(app: App, cmd: cli.CmdId, level: cli.HelpLevel, mode: Mode, opts: HelpOptions) -> str {
+    let spec = cli.with_wrap(app.spec.clone(), if mode == .Agent { 0 } else { opts.width })
+    let native = cli.help(spec, cmd, level)
+    let info = opts.catalog.get_cloned(cmd) ?? HelpInfo {}
+    let out = help_alert(app, mode)
+    let .Some(page) = help_parts(spec, cmd, native) else { return line_ending("$out$native") }
+    let tree: str = ""
+    tree_rows(app, cmd, level, opts, mode, "  ", mut tree)
+    if mode == .Agent {
+        let summary = compact_line(if info.summary.len > 0 { info.summary } else { page.about })
+        if summary.len > 0 { out.push("summary: $summary\n") }
+        let usage_lines = page.usage.lines()
+        for i in 0..usage_lines.len() {
+            let line = usage_lines[i]
+            if i == 0 { out.push("usage: ${line[7..]}\n") }
+            else { out.push("  ${line.trim()}\n") }
+        }
+        if tree.len > 0 { out.push("subcommands:\n$tree") }
+        for line in page.reference.lines() {
+            let value = compact_line(line)
+            if value.len == 0 { continue }
+            if line.starts_with("  ") { out.push("  - $value\n") }
+            else { out.push("$value\n") }
+        }
+        if info.details.len > 0 {
+            out.push("details: ${compact_line(info.details)}\n")
+        }
+        if info.quickstart.len() > 0 {
+            out.push("quickstart:\n")
+            for example in info.quickstart { out.push("  - ${compact_line(example)}\n") }
+        }
+    } else {
+        out.push("${page.about}${page.usage}\n")
+        if tree.len > 0 { out.push("\nCommand tree:\n$tree") }
+        out.push(page.reference)
+        if info.details.len > 0 { out.push("\n${info.details.trim()}\n") }
+        if info.quickstart.len() > 0 {
+            out.push("\nExamples:\n")
+            for example in info.quickstart { out.push("  $example\n") }
+        }
+    }
+    line_ending(out)
+}
+
+fn compact_line(s: str) -> str {
+    std.text.join(std.text.split_whitespace(s), " ")
+}

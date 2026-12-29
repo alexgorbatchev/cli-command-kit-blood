@@ -1,0 +1,125 @@
+namespace cli_command_kit
+
+/// The agent skill lives in skills/<cli>/SKILL.md on this GitHub branch.
+pub struct SkillSource {
+    repository: str,
+    branch: str,
+}
+
+pub struct InstallError { message: str }
+
+fn safe_segment(s: str) -> bool {
+    if s.len == 0 || s == "." || s == ".." { return false }
+    for i in 0..s.len {
+        let c = s.byte(i)
+        if !(std.text.is_ascii_alnum(c) || c == 46 || c == 95 || c == 45) { return false }
+    }
+    true
+}
+
+fn validate_skill(source: SkillSource, name: str) -> () fails { SetupError } {
+    let segments = source.repository.split("/")
+    if segments.len() != 2 || !safe_segment(segments[0]) || !safe_segment(segments[1]) {
+        fail SetupError { message: "skill repository must be a GitHub owner/repository" }
+    }
+    if source.branch.len == 0 || source.branch.starts_with("-") || source.branch.contains("..") || source.branch.ends_with(".") {
+        fail SetupError { message: "skill branch must be a valid Git branch" }
+    }
+    for segment in source.branch.split("/") {
+        if !safe_segment(segment) || segment.starts_with(".") || segment.ends_with(".lock") {
+            fail SetupError { message: "skill branch must be a valid Git branch" }
+        }
+    }
+    if !safe_segment(name) {
+        fail SetupError { message: "CLI name must be a single skill directory name" }
+    }
+}
+
+fn skill_instructions(source: SkillSource, name: str) -> str {
+    let repo = source.repository
+    let branch = source.branch
+    "Install the $name skill using the Skills CLI:\n\n  npx skills add $repo --skill $name\n\nSkill:\n\n  https://github.com/$repo/tree/$branch/skills/$name\n"
+}
+
+/// Fetch just the configured skill and its companions into a new <target>/<cli_name> directory.
+/// Git is invoked with argument vectors and terminal prompts disabled. An existing destination
+/// is rejected, including a dangling symlink and the winner of a concurrent install.
+pub fn install_skill(source: SkillSource, cli_name: str, target: str) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { SetupError, InstallError, std.sys.IoError } {
+    validate_skill(source, cli_name)?
+    let destination = std.path.join(target, cli_name)
+    if std.sys.Fs.exists(destination)? {
+        fail InstallError { message: "skill destination already exists: $destination" }
+    }
+    std.sys.Fs.make_dir_all(target)?
+    let stage = std.r#test.TempDir.new_in(target, "skill-install")?
+    let repo = std.path.join(stage.path(), "repo")
+    defer std.r#test.TempDir.close(move stage)?
+    let url = "https://github.com/${source.repository}.git"
+    git(["clone", "--depth=1", "--filter=blob:none", "--no-checkout", "--branch=${source.branch}", "--", url, repo.clone()],
+        "fetch the configured skill repository and branch")?
+    let relative = "skills/$cli_name"
+    git(["-C", repo.clone(), "--literal-pathspecs", "checkout", "HEAD", "--", relative.clone()],
+        "check out the skill directory")?
+
+    let installed = std.path.join(repo, relative)
+    let skills = std.path.join(repo, "skills")
+    let skill_file = std.path.join(installed, "SKILL.md")
+    if std.sys.Fs.stat(skills)?.kind != .Dir || std.sys.Fs.stat(installed)?.kind != .Dir ||
+        !std.sys.Fs.exists(skill_file)? || std.sys.Fs.stat(skill_file)?.kind != .File {
+        fail InstallError { message: "the configured branch must contain a regular skills/$cli_name/SKILL.md" }
+    }
+    let entries = std.sys.Fs.list(installed)?
+    // A rename at the final destination could replace an empty directory on POSIX.
+    std.sys.Fs.create_dir_mode(destination, 493)?
+    try {
+        for entry in entries {
+            let from = std.path.join(installed, entry.name)
+            let to = std.path.join(destination, entry.name)
+            std.sys.Fs.rename(from, to)?
+        }
+    } catch {
+        e => {
+            std.sys.Fs.remove_tree(destination)?
+            fail e
+        },
+    }
+    destination
+}
+
+fn git(move args: Vec<str>, action: str) -> ()
+    needs { std.sys.Env, std.sys.Process } fails { InstallError, std.sys.IoError } {
+    let env: Vec<str> = []
+    let inherited_git_state: Vec<str> = ["GIT_TERMINAL_PROMPT", "GIT_DIR", "GIT_WORK_TREE",
+        "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_PREFIX"]
+    for entry in std.sys.Env.vars_bytes() {
+        let key = try { entry.key.to_str()? } catch { std.Malformed { .. } => continue }
+        if inherited_git_state.contains(std.text.ascii_upper_str(key)) { continue }
+        let value = try { entry.value.to_str()? } catch { std.Malformed { .. } => continue }
+        env.push("$key=$value")
+    }
+    env.push("GIT_TERMINAL_PROMPT=0")
+    let cmd = std.sys.command("git")
+    cmd.args = args
+    cmd.env = .Some(env)
+    cmd.stdout = .Null
+    cmd.stderr = .Null
+    std.sys.timeout(mut cmd, 120_000_000_000)
+    let result = std.sys.Process.run_status(cmd)?
+    if result.status != (std.sys.Exit.Code { code: 0 }) {
+        fail InstallError { message: "Git could not $action" }
+    }
+}
+
+/// Execute an InstallSkill action and return its output. Call write to deliver the response.
+pub fn install_response(source: SkillSource, cli_name: str, target: str, mode: Mode) -> Response
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    try {
+        let path = install_skill(source, cli_name, target)?
+        success("installed: $path\n")
+    } catch {
+        SetupError { message } | InstallError { message } => failure(mode, message),
+        std.sys.IoError { kind, path } => failure(mode, "$path: ${kind.message()}"),
+    }
+}

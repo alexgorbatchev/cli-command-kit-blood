@@ -1,0 +1,51 @@
+namespace kit_demo
+
+@derive(cli.Command, Copy)
+@cli.Command(name: "notes", about: "Manage notes", version: "0.1.0")
+enum Notes {
+    /// Work with documents.
+    Doc(Doc),
+}
+
+@derive(cli.Command, Copy)
+enum Doc {
+    /// List documents.
+    List(ListOptions),
+}
+
+@derive(cli.Command, Copy)
+struct ListOptions {
+    @cli.Command(short: "l", default: "5", help: "Limit the number of documents")
+    limit: u64,
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let mode = cli_command_kit.mode_from_env()
+    let help = cli_command_kit.HelpOptions { width: cli_command_kit.terminal_width() }
+    let response = try {
+        let app = cli_command_kit.setup(cli.describe<Notes>(""), cli_command_kit.Options {
+            skill: .Some(cli_command_kit.SkillSource { repository: "example/notes", branch: "main" }),
+        })?
+        match move cli_command_kit.parse_env(app, mode, help) {
+            .Print { response } => response,
+            .InstallSkill { source, cli_name, target } => cli_command_kit.install_response(source, cli_name, target, mode),
+            .Domain { matches } => {
+                try {
+                    match cli.Command.decode<Notes>(matches, cli.ROOT_CMD)? {
+                        .Doc(.List(options)) => cli_command_kit.notice(mode, "limit: ${options.limit}"),
+                    }
+                } catch {
+                    usage => cli_command_kit.usage_response(app, usage, mode, help),
+                }
+            },
+        }
+    } catch {
+        cli_command_kit.SetupError { message } => cli_command_kit.failure(mode, message),
+    }
+    try { cli_command_kit.write(response)? } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln(cli_command_kit.display_message("$path: ${kind.message()}"))
+            1
+        },
+    }
+}

@@ -1,0 +1,136 @@
+namespace cli_command_kit
+
+/// Built-in routes are optional. A consumer can use a route name itself by disabling it.
+pub struct Options {
+    help_command: bool = true,
+    completion_command: bool = true,
+    skill: Option<SkillSource> = .None,
+}
+
+/// An application spec with the generated routes registered on that same native tree.
+pub struct App {
+    spec: cli.Spec,
+    priv help: Option<cli.CmdId>,
+    priv completion: Option<cli.CmdId>,
+    priv skill: Option<cli.CmdId>,
+    priv install: Option<cli.CmdId>,
+    priv source: Option<SkillSource>,
+    priv hidden: Set<cli.CmdId> = Set.new(),
+}
+
+/// A setup failure occurs before the decorated spec is returned.
+pub struct SetupError { message: str }
+
+pub fn setup(move spec: cli.Spec, move options: Options) -> App fails { SetupError } {
+    let app = App { spec, help: .None, completion: .None, skill: .None, install: .None, source: options.skill }
+    if options.help_command {
+        let id = reserve(mut app.spec, "help", "Print help for a command")?
+        let _ = cli.arg(mut app.spec, id, "command", .Many, cli.Attrs {
+            role: .Positional { value_name: "COMMAND" },
+            help: "Command path to display",
+        })
+        app.help = .Some(id)
+    }
+    if options.completion_command {
+        let id = reserve(mut app.spec, "completion", "Generate a shell completion script")?
+        let _ = cli.arg(mut app.spec, id, "shell", .One, cli.Attrs {
+            role: .Positional { value_name: "SHELL" },
+            help: "Shell to generate a completion script for",
+            choices: ["bash", "zsh", "fish"],
+        })
+        app.completion = .Some(id)
+    }
+    if app.source is .Some(source) {
+        validate_skill(source, app.spec.command_name(cli.ROOT_CMD))?
+        let id = reserve(mut app.spec, "skill", "Show how to install the agent skill")?
+        let _ = cli.default_sub(mut app.spec, id, "")
+        let install = cli.sub(mut app.spec, id, "install", "Install the agent skill in a target directory")
+        let _ = cli.arg(mut app.spec, install, "dir", .One, cli.Attrs {
+            role: .Positional { value_name: "DIR" },
+            help: "Parent directory for the installed skill",
+            complete: "dirs",
+        })
+        app.skill = .Some(id)
+        app.install = .Some(install)
+    }
+    app.hidden = hidden_ids(app.spec)
+    app
+}
+
+fn reserve(mut spec: cli.Spec, name: str, about: str) -> cli.CmdId fails { SetupError } {
+    if spec.find_child(cli.ROOT_CMD, name).is_some() {
+        fail SetupError { message: "command name or alias already registered: $name" }
+    }
+    cli.sub(mut spec, cli.ROOT_CMD, name.clone(), about.clone())
+}
+
+/// Only the app handles domain behavior. The kit returns ordinary Blood matches on that path.
+pub enum Action {
+    Domain { matches: cli.Matches },
+    Print { response: Response },
+    InstallSkill { source: SkillSource, cli_name: str, target: str },
+}
+
+pub fn parse(app: App, move args: Vec<str>, mode: Mode, help: HelpOptions) -> Action {
+    let parsed = try cli.matches(app.spec.clone(), args)
+    route(app, move parsed, mode, help)
+}
+
+/// Match raw argv and sample declared environment fallbacks using Blood's native matcher.
+pub fn parse_env(app: App, mode: Mode, help: HelpOptions) -> Action needs { std.sys.Env } {
+    let parsed = try cli.match_env_bytes(app.spec.clone())
+    route(app, move parsed, mode, help)
+}
+
+fn route(app: App, move parsed: Result<cli.Matches, cli.Usage>, mode: Mode, help: HelpOptions) -> Action {
+    match move parsed {
+        .Ok(matches) => dispatch(app, move matches, mode, help),
+        .Err(usage) => .Print { response: usage_response(app, usage, mode, help) },
+    }
+}
+
+/// Route pre-parsed native matches, for example after a consumer-specific environment layer.
+pub fn dispatch(app: App, move matches: cli.Matches, mode: Mode, help: HelpOptions) -> Action {
+    let top = cli.chosen(matches, cli.ROOT_CMD)
+    if app.help == .Some(top) {
+        let names = cli.texts(matches, top, "command")
+        let cmd = cli.ROOT_CMD
+        for name in names {
+            let .Some(child) = app.spec.find_child(cmd, name) else {
+                let err = cli.ParseError.UnknownSubcommand { cmd, name: name.clone() }
+                return .Print { response: parser_error(app.spec, err, mode) }
+            }
+            cmd = child
+        }
+        return .Print { response: success(render_help(app, cmd, .Long, mode, help)) }
+    }
+    if app.completion == .Some(top) {
+        let args = cli.texts(matches, top, "shell")
+        let word = args.get_cloned(0) ?? ""
+        let shell: cli.Shell = match word {
+            "bash" => .Bash,
+            "zsh" => .Zsh,
+            "fish" => .Fish,
+            _ => {
+                let usage = cli.invalid(matches, top, "shell", word, "bash, zsh, or fish", "")
+                return .Print { response: usage_response(app, usage, mode, help) }
+            },
+        }
+        return .Print { response: success(cli.complete(app.spec, shell)) }
+    }
+    if app.skill == .Some(top) && app.source is .Some(source) {
+        let cli_name: str = app.spec.command_name(cli.ROOT_CMD).to_owned()
+        let sub = cli.chosen(matches, top)
+        if app.install == .Some(sub) {
+            let args = cli.texts(matches, sub, "dir")
+            let target = args.get_cloned(0) ?? ""
+            if target.len == 0 {
+                let usage = cli.invalid(matches, sub, "dir", target, "nonempty directory", "")
+                return .Print { response: usage_response(app, usage, mode, help) }
+            }
+            return .InstallSkill { source: source.clone(), cli_name, target }
+        }
+        return .Print { response: success(skill_instructions(source, cli_name)) }
+    }
+    .Domain { matches }
+}

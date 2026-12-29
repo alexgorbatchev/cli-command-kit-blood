@@ -1,0 +1,90 @@
+namespace cli_command_kit
+
+@derive(std.Eq, Copy)
+pub enum Mode { Human, Agent }
+
+pub fn mode_from_value(value: str) -> Mode {
+    match std.text.ascii_lower_str(value.trim()) {
+        "1" | "true" | "yes" => .Agent,
+        _ => .Human,
+    }
+}
+
+pub fn mode_from_env() -> Mode needs { std.sys.Env } {
+    mode_from_value(std.sys.Env.var("AGENT") ?? "")
+}
+
+pub struct Response {
+    text: str,
+    code: u8,
+}
+
+pub fn success(text: str) -> Response {
+    Response { text: text.clone(), code: 0 }
+}
+
+pub fn failure(mode: Mode, text: str) -> Response {
+    let prefix = if mode == .Agent { "ERR:" } else { "error:" }
+    Response { text: "$prefix ${text.trim_end()}\n", code: 1 }
+}
+
+pub fn notice(mode: Mode, text: str) -> Response {
+    let prefix = if mode == .Agent { "OK:" } else { "[OK]" }
+    success("$prefix ${text.trim_end()}\n")
+}
+
+fn line_ending(text: str) -> str {
+    "${text.trim_end()}\n"
+}
+
+/// Write successful output to stdout and failures to stderr. Return the intended process status,
+/// or propagate a stream failure to the consumer. Fold home paths only at the display boundary.
+pub fn write(response: Response) -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let text = display_message(response.text)
+    if response.code == 0 {
+        std.sys.Stdio.write_out_no_sigpipe(text)?
+    } else {
+        std.sys.Stdio.write_err_bytes_no_sigpipe(text)?
+    }
+    response.code
+}
+
+pub fn display_message(text: str) -> str needs { std.sys.Env } {
+    fold_message(text, std.sys.home_dir() ?? "")
+}
+
+/// Fold full home path segments, including quoted paths inside an error.
+pub fn fold_message(text: str, home: str) -> str {
+    if home.len <= 1 { return text.clone() }
+    let out: str = ""
+    let scan: u64 = 0
+    let kept: u64 = 0
+    while scan < text.len {
+        let start = try { text.find_from(home, scan)? } catch { std.NotFound {} => break }
+        let end = start + home.len
+        let before = start == 0 || boundary_before(text, start)
+        let after = end == text.len || boundary_after(text, end)
+        if before && after {
+            out.push(text[kept..start])
+            out.push("~")
+            kept = end
+        }
+        scan = end
+    }
+    out.push(text[kept..])
+    out
+}
+
+fn boundary_before(text: str, at: u64) -> bool {
+    let start = text.floor_char_boundary(at - 1)
+    let c = std.text.decode_char(text, start).c
+    std.text.is_whitespace(c) || c == '\'' || c == '"' || c == '(' ||
+        c == '[' || c == ':' || c == '='
+}
+
+fn boundary_after(text: str, at: u64) -> bool {
+    let c = std.text.decode_char(text, at).c
+    std.text.is_whitespace(c) || c == '/' || c == '\\' || c == '\'' ||
+        c == '"' || c == ')' || c == ']' || c == ';' ||
+        c == ':' || c == ','
+}

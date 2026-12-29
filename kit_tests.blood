@@ -1,0 +1,184 @@
+namespace cli_command_kit
+
+fn fixture() -> App fails { SetupError } {
+    let spec = cli.with_version(cli.root("notes", "Manage notes"), "1.0.0")
+    let doc = cli.sub_aliased(mut spec, cli.ROOT_CMD, "doc", ["documents"], "Work with documents")
+    let private_list = cli.sub(mut spec, doc, "list", "Internal document list")
+    cli.hide(mut spec, private_list)
+    let item = cli.sub(mut spec, doc, "inspect", "Inspect a long but otherwise ordinary document description")
+    let _ = cli.arg(mut spec, item, "file", .One, cli.Attrs {
+        role: .Positional { value_name: "FILE" },
+        help: "Local file to inspect",
+    })
+    let public = cli.sub(mut spec, cli.ROOT_CMD, "public", "Public material")
+    let _ = cli.sub(mut spec, public, "list", "List public entries")
+    let _ = cli.arg(mut spec, cli.ROOT_CMD, "config", .Maybe, cli.Attrs {
+        role: .Option { short: "c", default: .Some("local.toml") },
+        help: "Configuration file",
+        opts: cli.ArgOptions { env: "NOTES_CONFIG" },
+    })
+    setup(move spec, Options { skill: .Some(SkillSource { repository: "example/notes", branch: "main" }) })?
+}
+
+fn printed(app: App, move words: Vec<str>, mode: Mode, width: u64) -> Response {
+    match move parse(app, move words, mode, HelpOptions { width }) {
+        .Print { response } => response,
+        _ => Response { code: 99, text: "expected printed outcome" },
+    }
+}
+
+test "help routes and alias select the same full native reference" {
+    let app = fixture()?
+    let flag = printed(app, ["documents", "inspect", "--help"], .Agent, 40)
+    let route = printed(app, ["help", "doc", "inspect"], .Agent, 120)
+    assert flag.code == 0
+    assert flag.text == route.text
+    assert flag.text.starts_with("ALERT: Agents must read `AGENT=1 notes skill` before using this tool.\n")
+    assert flag.text.contains("usage: notes doc inspect")
+    assert flag.text.contains("<FILE>")
+    assert flag.text.contains("--config")
+    assert flag.text.contains("NOTES_CONFIG")
+    assert flag.text.contains("local.toml")
+    assert printed(app, ["help", "missing"], .Agent, 40).text.contains("ERR:")
+    assert printed(app, ["help", "doc", "missing"], .Human, 40).code == 2
+}
+
+test "root tree includes visible descendants and hides the correct same-name command" {
+    let app = fixture()?
+    let a = printed(app, ["--help"], .Agent, 30)
+    let b = printed(app, ["--help"], .Agent, 120)
+    assert a.text == b.text
+    assert a.text.contains("  - doc, documents: Work with documents")
+    assert a.text.contains("    - inspect")
+    assert a.text.contains("Options:\n  -")
+    assert !a.text.contains("Commands:")
+    assert !a.text.contains("Usage:")
+    assert a.text.contains("    - list: List public entries")
+    assert !a.text.contains("Internal document list")
+    let all = printed(app, ["--help-all"], .Agent, 30)
+    assert all.text.contains("    - list: Internal document list")
+    let human = printed(app, ["--help"], .Human, 60)
+    assert human.text.contains("  ├─ doc, documents")
+    assert !human.text.contains("Commands:")
+    assert human.text.contains("  │  ╰─ inspect")
+    assert !human.text.contains("ALERT:")
+    assert !human.text.contains("Internal document list")
+    for line in human.text.lines() {
+        assert std.text.str_width(line) <= 60
+        assert line == line.trim_end()
+    }
+}
+
+test "custom usage and prose headings survive help composition" {
+    let spec = cli.with_usage_lines(cli.root("notes", "Manage notes\n\nCommands:\nYou can view notes here."),
+        ["notes doc", "notes help doc"])
+    let _ = cli.sub(mut spec, cli.ROOT_CMD, "doc", "Work with documents")
+    let app = setup(move spec, Options {})?
+    let human = printed(app, ["--help"], .Human, 90)
+    assert human.text.contains("Commands:\nYou can view notes here.")
+    assert human.text.contains("Usage: notes doc\n       notes help doc")
+    let agent = printed(app, ["--help"], .Agent, 90)
+    assert agent.text.contains("usage: notes doc\n  notes help doc")
+    assert agent.text.contains("subcommands:\n  - doc: Work with documents")
+}
+
+test "native parsing preserves domain matches, global flags and literal operands" {
+    let app = fixture()?
+    let action = parse(app, ["-c", "a.toml", "documents", "inspect", "--", "--help"], .Human, HelpOptions {})
+    match move action {
+        .Domain { matches } => {
+            let doc = cli.chosen(matches, cli.ROOT_CMD)
+            let inspect = cli.chosen(matches, doc)
+            assert matches.spec.command_name(doc) == "doc"
+            assert matches.spec.command_name(inspect) == "inspect"
+            assert cli.texts(matches, inspect, "file") == ["--help"]
+            assert cli.texts(matches, cli.ROOT_CMD, "config") == ["a.toml"]
+        },
+        _ => { assert false },
+    }
+    assert printed(app, ["doc", "inspect"], .Agent, 60).code == 2
+    assert printed(app, ["--version"], .Agent, 60).text == "1.0.0\n"
+}
+
+test "completion uses native generators and contains consumer subcommands" {
+    let app = fixture()?
+    for shell in ["bash", "zsh", "fish"] {
+        let command = printed(app, ["completion", shell.clone()], .Human, 100)
+        let flag = printed(app, ["--completions", shell.clone()], .Agent, 40)
+        assert command.code == 0
+        assert command.text == flag.text
+        assert command.text.contains("inspect")
+        assert command.text.contains("completion")
+        assert command.text.contains("notes")
+        assert !command.text.contains("ALERT:")
+    }
+    let invalid = printed(app, ["completion", "powershell"], .Agent, 40)
+    assert invalid.code == 2
+    assert invalid.text.starts_with("ERR: ")
+    assert printed(app, ["completion"], .Human, 40).code == 2
+}
+
+test "skill instructions are offline, exact and shared across modes" {
+    let app = fixture()?
+    let human = printed(app, ["skill"], .Human, 50)
+    let agent = printed(app, ["skill"], .Agent, 80)
+    assert human.code == 0
+    assert human.text == agent.text
+    assert agent.text == "Install the notes skill using the Skills CLI:\n\n  npx skills add example/notes --skill notes\n\nSkill:\n\n  https://github.com/example/notes/tree/main/skills/notes\n"
+    assert printed(app, ["skill", "install", "--help"], .Agent, 50).text.contains("notes skill install")
+    assert printed(app, ["skill", "install"], .Agent, 50).code == 2
+    assert printed(app, ["skill", "install", ""], .Agent, 50).code == 2
+    assert printed(app, ["skill", "extra"], .Human, 50).code == 2
+    match move parse(app, ["skill", "install", "a dir"], .Human, HelpOptions {}) {
+        .InstallSkill { source, cli_name, target } => {
+            assert source.repository == "example/notes"
+            assert cli_name == "notes"
+            assert target == "a dir"
+        },
+        _ => { assert false },
+    }
+}
+
+test "setup rejects collisions and validates skill source before use" {
+    let spec = cli.root("notes", "")
+    let _ = cli.sub_aliased(mut spec, cli.ROOT_CMD, "scripts", ["completion"], "")
+    let rejected = try setup(spec.clone(), Options {})
+    assert rejected.is_err()
+    let app = setup(move spec, Options { help_command: false, completion_command: false })?
+    assert !printed(app, ["--help"], .Agent, 80).text.contains("ALERT:")
+    for source in [
+        SkillSource { repository: "bad", branch: "main" },
+        SkillSource { repository: "example/..", branch: "main" },
+        SkillSource { repository: "example/notes", branch: "" },
+        SkillSource { repository: "example/notes", branch: "x/../main" },
+        SkillSource { repository: "example/notes", branch: "--main" },
+    ] {
+        let invalid = try setup(cli.root("notes", ""), Options { skill: .Some(source.clone()) })
+        assert invalid.is_err()
+    }
+}
+
+test "output separates streams, keeps statuses, and returns write failures" {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Snapshot } {
+        assert write(notice(.Agent, "updated"))? == 0
+        assert write(failure(.Agent, "could not update"))? == 1
+        assert write(Response { text: "ERR: invalid flag\n", code: 2 })? == 2
+        assert std.sys.Stdio.Capture.stdout_text()? == "OK: updated\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == "ERR: could not update\nERR: invalid flag\n"
+    }
+    provide { std.sys.Stdio.BrokenPipe, std.sys.Env.Snapshot } {
+        let result = try write(success("help\n"))
+        assert result.is_err()
+    }
+}
+
+test "mode detection and home folding preserve boundaries" {
+    for value in ["1", " true ", "YES", " True\t"] { assert mode_from_value(value) == .Agent }
+    for value in ["0", "", "false", "on"] { assert mode_from_value(value) == .Human }
+    assert fold_message("/home/ana", "/home/ana") == "~"
+    assert fold_message("failed: (‘outside’) '/home/ana/file', /home/anabel elsewhere", "/home/ana") ==
+        "failed: (‘outside’) '~/file', /home/anabel elsewhere"
+    assert fold_message("q/home/ana /tmp/file", "/home/ana") == "q/home/ana /tmp/file"
+    assert fold_message("before\u{2003}/home/ana\u{2003}after", "/home/ana") == "before\u{2003}~\u{2003}after"
+    assert fold_message("nothing", "") == "nothing"
+}

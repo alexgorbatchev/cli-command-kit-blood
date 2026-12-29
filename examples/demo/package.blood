@@ -1,0 +1,9 @@
+Package {
+    name: "kit_demo"
+    entry: "kit_demo.main"
+    deps: [Dep {
+        name: "cli_command_kit"
+        source: .Path { path: "../.." }
+        caps: [.Env, .Fs, .Process, .Stdio]
+    }]
+}
