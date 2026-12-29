@@ -11,12 +11,22 @@ enum Notes {
 enum Doc {
     /// List documents.
     List(ListOptions),
+    /// Inspect a document and optionally select a line.
+    Inspect(InspectOptions),
 }
 
 @derive(cli.Command, Copy)
 struct ListOptions {
     @cli.Command(short: "l", default: "5", help: "Limit the number of documents")
     limit: u64,
+}
+
+@derive(cli.Command, Copy)
+struct InspectOptions {
+    @cli.Command(positional: true, value_name: "ID", help: "ID of the document to inspect")
+    id: u64,
+    @cli.Command(positional: true, value_name: "LINE", help: "Line to inspect")
+    line: Option<u64>,
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
@@ -33,6 +43,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.St
                 try {
                     match cli.Command.decode<Notes>(matches, cli.ROOT_CMD)? {
                         .Doc(.List(options)) => cli_command_kit.notice(mode, "limit: ${options.limit}"),
+                        .Doc(.Inspect(options)) => cli_command_kit.notice(mode, "document: ${options.id}, line: ${options.line ?? 1}"),
                     }
                 } catch {
                     usage => cli_command_kit.usage_response(app, usage, mode, help),

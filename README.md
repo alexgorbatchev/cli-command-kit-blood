@@ -21,7 +21,7 @@ Pass your completed `cli.Spec` to `cli_command_kit.setup`. Use `parse_env` for p
 
 | Invocation | Behavior |
 | --- | --- |
-| `notes --help`, `notes help doc list` | Show native command help with a visible command tree. `AGENT=1` uses a width-independent text format. |
+| `notes --help`, `notes help doc list` | Show native command help with a visible command tree. Human help shows descendant usage, supported completion shells, and how to open help for a subcommand. `AGENT=1` uses a width-independent text format. |
 | `notes completion bash` | Generate a native Bash, Zsh, or Fish completion script. |
 | `notes skill` | Print the same installation instructions in both modes. |
 | `notes skill install ~/skills` | Copy the configured repository's `skills/notes` directory to a fresh `~/skills/notes` directory without overwriting an existing skill. |

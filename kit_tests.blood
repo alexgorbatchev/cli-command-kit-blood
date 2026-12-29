@@ -49,7 +49,9 @@ test "root tree includes visible descendants and hides the correct same-name com
     let b = printed(app, ["--help"], .Agent, 120)
     assert a.text == b.text
     assert a.text.contains("  - doc, documents: Work with documents")
-    assert a.text.contains("    - inspect")
+    assert a.text.contains("    - inspect: Inspect a long")
+    assert a.text.contains("  - completion: Generate a shell completion script")
+    assert !a.text.contains("Use \"")
     assert a.text.contains("Options:\n  -")
     assert !a.text.contains("Commands:")
     assert !a.text.contains("Usage:")
@@ -60,12 +62,48 @@ test "root tree includes visible descendants and hides the correct same-name com
     let human = printed(app, ["--help"], .Human, 60)
     assert human.text.contains("  ├─ doc, documents")
     assert !human.text.contains("Commands:")
-    assert human.text.contains("  │  ╰─ inspect")
+    assert human.text.contains("  │  ╰─ inspect <FILE>")
+    assert human.text.contains("  ├─ help [COMMAND]...")
+    assert human.text.contains("  ├─ completion <SHELL>")
+    assert human.text.contains("(bash, zsh, fish)")
     assert !human.text.contains("ALERT:")
     assert !human.text.contains("Internal document list")
     for line in human.text.lines() {
         assert std.text.str_width(line) <= 60
         assert line == line.trim_end()
+    }
+}
+
+test "human tree shows default-action operands and wraps navigation cues" {
+    let spec = cli.root("notes", "")
+    let doc = cli.sub_aliased(mut spec, cli.ROOT_CMD, "document", ["doc"], "Work with documents")
+    let action = cli.default_sub(mut spec, doc, "")
+    let _ = cli.arg(mut spec, action, "query", .Maybe, cli.Attrs {
+        role: .Positional { value_name: "SEARCH QUERY" },
+        section: "Search",
+    })
+    let detail = cli.sub(mut spec, doc, "inspect", "")
+    let _ = cli.arg(mut spec, detail, "ids", .Many, cli.Attrs {
+        role: .Positional { value_name: "ID" },
+    })
+    let controls = cli.sub(mut spec, cli.ROOT_CMD, "completion", "Consumer-defined command")
+    let _ = cli.arg(mut spec, controls, "shell", .One, cli.Attrs {
+        role: .Positional { value_name: "KIND" },
+        choices: ["one", "two"],
+    })
+    let app = setup(move spec, Options { completion_command: false })?
+    let root = printed(app, ["--help"], .Human, 44)
+    assert root.text.contains("document, doc [SEARCH QUERY]")
+    assert root.text.contains("inspect [ID]...")
+    assert root.text.contains("completion <KIND>")
+    assert !root.text.contains("(bash, zsh, fish)")
+    assert root.text.contains("Use \"notes [command] --help\" for more")
+    let group = printed(app, ["doc", "--help"], .Human, 44)
+    assert group.text.contains("Use \"notes document [command] --help\" for")
+    let leaf = printed(app, ["doc", "inspect", "--help"], .Human, 44)
+    assert !leaf.text.contains("[command] --help")
+    for line in root.text.lines() {
+        assert std.text.str_width(line) <= 44
     }
 }
 

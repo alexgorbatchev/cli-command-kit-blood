@@ -36,7 +36,7 @@ pub fn setup(move spec: cli.Spec, move options: Options) -> App fails { SetupErr
         let _ = cli.arg(mut app.spec, id, "shell", .One, cli.Attrs {
             role: .Positional { value_name: "SHELL" },
             help: "Shell to generate a completion script for",
-            choices: ["bash", "zsh", "fish"],
+            choices: completion_shells(),
         })
         app.completion = .Some(id)
     }
@@ -56,6 +56,8 @@ pub fn setup(move spec: cli.Spec, move options: Options) -> App fails { SetupErr
     app.hidden = hidden_ids(app.spec)
     app
 }
+
+fn completion_shells() -> Vec<str> { ["bash", "zsh", "fish"] }
 
 fn reserve(mut spec: cli.Spec, name: str, about: str) -> cli.CmdId fails { SetupError } {
     if spec.find_child(cli.ROOT_CMD, name).is_some() {

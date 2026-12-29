@@ -24,6 +24,16 @@ export AGENT=0
 "$demo" --help > "$scratch/help"
 grep -q 'Command tree:' "$scratch/help"
 grep -q 'List documents' "$scratch/help"
+for columns in 44 90; do
+    COLUMNS="$columns" "$demo" --help > "$scratch/help"
+    grep -Fq 'inspect <ID> [LINE]' "$scratch/help"
+    grep -Fq 'completion <SHELL>' "$scratch/help"
+    grep -Fq '(bash, zsh, fish)' "$scratch/help"
+    grep -Fq 'Use "notes [command] --help"' "$scratch/help"
+    COLUMNS="$columns" "$demo" doc --help > "$scratch/group"
+    grep -Fq 'Use "notes doc [command] --help"' "$scratch/group"
+done
+"$demo" doc inspect 42 7 | grep -Fxq '[OK] document: 42, line: 7'
 "$demo" skill > "$scratch/human"
 AGENT=yes "$demo" skill > "$scratch/agent"
 cmp "$scratch/human" "$scratch/agent"

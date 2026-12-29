@@ -148,7 +148,7 @@ fn child_label(rows: str, name: str) -> str {
 }
 
 fn tree_rows(app: App, cmd: cli.CmdId, level: cli.HelpLevel, opts: HelpOptions,
-             mode: Mode, prefix: str, mut out: str) {
+             mode: Mode, path: str, prefix: str, mut out: str) {
     let items = children(app, cmd, level)
     if items.len() == 0 { return }
     let spec = cli.with_wrap(app.spec.clone(), 0)
@@ -163,13 +163,53 @@ fn tree_rows(app: App, cmd: cli.CmdId, level: cli.HelpLevel, opts: HelpOptions,
             out.push(label)
             if summary.len > 0 { out.push(": $summary") }
             out.push("\n")
-            tree_rows(app, child.id, level, opts, mode, "$prefix  ", mut out)
+            tree_rows(app, child.id, level, opts, mode, "", "$prefix  ", mut out)
         } else {
             let branch = if last { "╰─ " } else { "├─ " }
             let rail = if last { "   " } else { "│  " }
-            tree_line("$prefix$branch$label", "$prefix$rail", summary, opts.width, mut out)
-            tree_rows(app, child.id, level, opts, mode, "$prefix$rail", mut out)
+            let child_path = "$path ${child.name}"
+            let syntax = child_syntax(app, child.id, child_path)
+            let description = if app.completion == .Some(child.id) {
+                let shells = std.text.join(completion_shells(), ", ")
+                "$summary ($shells)"
+            } else {
+                summary
+            }
+            out.push("$prefix$branch")
+            tree_line("$label$syntax", "$prefix$rail", description, opts.width, mut out)
+            tree_rows(app, child.id, level, opts, mode, child_path, "$prefix$rail", mut out)
         }
+    }
+}
+
+/// CmdId and argument metadata are opaque in Blood 0.0.25. Use the native
+/// synopsis for spelling, order, cardinality and default-action operands.
+fn command_path(spec: cli.Spec, cmd: cli.CmdId) -> str {
+    let bare = spec.clone()
+    bare.args = []
+    let usage = cli.usage(bare, cmd)
+    let path = usage[7..]
+    without_child_slot(path.clone())
+}
+
+fn without_child_slot(move line: str) -> str {
+    if line.ends_with(" <COMMAND>") || line.ends_with(" [COMMAND]") {
+        return line[..line.len - 10].clone()
+    }
+    move line
+}
+
+fn child_syntax(app: App, cmd: cli.CmdId, path: str) -> str {
+    let lines = cli.usage(app.spec, cmd).lines()
+    let head = "Usage: $path"
+    let line = lines[0]
+    if !line.starts_with(head) { return "" }
+    let suffix = line[head.len..]
+    // With a default-action operand, Blood prints the child slot on a separate line.
+    if lines.len() == 1 && children(app, cmd, .All).len() > 0 {
+        without_child_slot(suffix.clone())
+    } else {
+        suffix.clone()
     }
 }
 
@@ -184,26 +224,31 @@ fn command_summary(spec: cli.Spec, id: cli.CmdId, level: cli.HelpLevel, opts: He
 }
 
 fn tree_line(label: str, rail: str, summary: str, width: u64, mut out: str) {
-    out.push(label)
+    let rail_width = std.text.str_width(rail)
+    let label_width = rail_width + std.text.str_width(label)
+    append_wrapped(label, rail_width, rail, width, mut out)
     if summary.len == 0 {
         out.push("\n")
         return
     }
-    let label_width = std.text.str_width(label)
-    let rail_width = std.text.str_width(rail)
     let column = 30
     let inline_row = label_width + 2 <= column && (width == 0 || column + 20 <= width)
     let description_column = if inline_row { column } else { rail_width + 2 }
     let continuation = "$rail${std.text.repeat(" ", description_column - rail_width)}"
     if inline_row { out.push(std.text.repeat(" ", column - label_width)) }
     else { out.push("\n$continuation") }
-    let cells = description_column
-    for word in std.text.split_whitespace(summary) {
+    append_wrapped(summary, description_column, continuation, width, mut out)
+    out.push("\n")
+}
+
+fn append_wrapped(text: str, column: u64, continuation: str, width: u64, mut out: str) {
+    let cells = column
+    for word in std.text.split_whitespace(text) {
         let word_width = std.text.str_width(word)
-        if cells > description_column {
+        if cells > column {
             if width > 0 && cells + 1 + word_width > width {
                 out.push("\n$continuation")
-                cells = description_column
+                cells = column
             } else {
                 out.push(" ")
                 cells = cells + 1
@@ -212,7 +257,6 @@ fn tree_line(label: str, rail: str, summary: str, width: u64, mut out: str) {
         out.push(word)
         cells = cells + word_width
     }
-    out.push("\n")
 }
 
 /// Render the entire visible command inventory and the native reference for a selected command.
@@ -224,7 +268,8 @@ pub fn render_help(app: App, cmd: cli.CmdId, level: cli.HelpLevel, mode: Mode, o
     let out = help_alert(app, mode)
     let .Some(page) = help_parts(spec, cmd, native) else { return line_ending("$out$native") }
     let tree: str = ""
-    tree_rows(app, cmd, level, opts, mode, "  ", mut tree)
+    let path = if mode == .Human { command_path(spec, cmd) } else { "" }
+    tree_rows(app, cmd, level, opts, mode, path, "  ", mut tree)
     if mode == .Agent {
         let summary = compact_line(if info.summary.len > 0 { info.summary } else { page.about })
         if summary.len > 0 { out.push("summary: $summary\n") }
@@ -256,6 +301,12 @@ pub fn render_help(app: App, cmd: cli.CmdId, level: cli.HelpLevel, mode: Mode, o
         if info.quickstart.len() > 0 {
             out.push("\nExamples:\n")
             for example in info.quickstart { out.push("  $example\n") }
+        }
+        if tree.len > 0 {
+            let hint = "Use \"$path [command] --help\" for more information about a command."
+            out.push("\n")
+            append_wrapped(hint, 0, "", opts.width, mut out)
+            out.push("\n")
         }
     }
     line_ending(out)
