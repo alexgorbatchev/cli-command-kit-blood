@@ -1,0 +1,958 @@
+namespace cli_command_kit
+
+/// A flag, option or positional argument of a declared command. An empty `short` and `long`
+/// make it positional. The `bool` kind is a flag that takes no value.
+pub struct TreeParam {
+    id: str,
+    short: str = "",
+    long: str = "",
+    value_name: str = "",
+    kind: str = "bool",
+    help: str = "",
+    default: Option<str> = .None,
+    required: bool = false,
+    /// Listed under "Global Flags". Declare it on every command that accepts it.
+    global: bool = false,
+    /// Cannot be combined with another argument of the same command.
+    exclusive: bool = false,
+    allow_empty: bool = false,
+    choices: Vec<str> = [],
+}
+
+/// One command. List parameters and commands in the order help shows them. A flag with the ID
+/// `help` requests the command's help page.
+pub struct TreeCommand {
+    name: str,
+    about: str,
+    long_about: str = "",
+    /// The index of the parent command. The root is command 0 and is its own parent.
+    parent: u64 = 0,
+    params: Vec<TreeParam> = [],
+}
+
+/// A command tree whose help and argument errors match the clap-based Rust command kit.
+pub struct Tree {
+    commands: Vec<TreeCommand>,
+    /// Add the root `help <command>` route.
+    help_command: bool = true,
+    /// Open every agent help page with the instruction to read the skill.
+    skill: bool = false,
+}
+
+/// What an argument vector asks for.
+///
+/// A help command below `Tree.commands.len()` is that command's page. From that length upwards
+/// it is a page of the built-in `help` command: the length itself is `help`, the length plus a
+/// command index is `help <command>` as `help help <command>` shows it, and twice the length is
+/// `help help`.
+pub enum TreeOutcome {
+    Run { command: u64, values: Map<str, str> },
+    Help { command: u64 },
+    /// A complete diagnostic for stderr. The process should exit 1.
+    Reject { text: str },
+}
+
+priv struct Rejection { text: str }
+
+priv fn is_positional(param: TreeParam) -> bool { param.short == "" && param.long == "" }
+
+priv fn takes_value(param: TreeParam) -> bool { param.kind != "bool" }
+
+priv fn child_indexes(tree: Tree, parent: u64) -> Vec<u64> {
+    let found = Vec.new<u64>()
+    for index in 1..tree.commands.len() {
+        if tree.commands[index].parent == parent {
+            found.push(index)
+        }
+    }
+    found
+}
+
+priv fn find_child(tree: Tree, parent: u64, name: str) -> Option<u64> {
+    for index in 1..tree.commands.len() {
+        if tree.commands[index].parent == parent && tree.commands[index].name == name {
+            return .Some(index)
+        }
+    }
+    .None
+}
+
+priv fn command_line(tree: Tree, command: u64) -> str {
+    let count = tree.commands.len()
+    let names = Vec.new<str>()
+    let at = command
+    let prefix = tree.commands[0].name.clone()
+    if command >= count {
+        prefix.push(" help")
+        at = command - count
+        if at == count {
+            return "$prefix help"
+        }
+    }
+    while at != 0 {
+        names.push(tree.commands[at].name.clone())
+        at = tree.commands[at].parent
+    }
+    while names.len() > 0 {
+        let name = names.pop() ?? ""
+        prefix.push(" $name")
+    }
+    prefix
+}
+
+priv fn positional_label(param: TreeParam) -> str {
+    if param.required { "<${param.value_name}>" } else { "[${param.value_name}]" }
+}
+
+/// How an error names the parameter.
+priv fn param_label(param: TreeParam) -> str {
+    if is_positional(param) {
+        return positional_label(param)
+    }
+    let label = if param.long != "" { "--${param.long}" } else { "-${param.short}" }
+    if takes_value(param) { "$label <${param.value_name}>" } else { label }
+}
+
+priv fn command_label(command: TreeCommand) -> str {
+    let label = command.name.clone()
+    for param in command.params {
+        if is_positional(param) {
+            label.push(" ${positional_label(param)}")
+        }
+    }
+    label
+}
+
+priv fn full_usage(tree: Tree, command: u64) -> str {
+    let line = command_line(tree, command)
+    let count = tree.commands.len()
+    if command >= count {
+        let target = command - count
+        if target < count && (target == 0 || child_indexes(tree, target).len() > 0) {
+            line.push(" [COMMAND]")
+        }
+        return line
+    }
+    let node = tree.commands[command]
+    for param in node.params {
+        if !is_positional(param) && param.id != "help" {
+            line.push(" [OPTIONS]")
+            break
+        }
+    }
+    for param in node.params {
+        if is_positional(param) {
+            line.push(" ${positional_label(param)}")
+        }
+    }
+    if child_indexes(tree, command).len() > 0 {
+        line.push(" [COMMAND]")
+    }
+    line
+}
+
+/// clap narrows a usage line to the arguments already given, plus every positional.
+priv fn smart_usage(tree: Tree, command: u64, used: Vec<u64>) -> str {
+    if used.len() == 0 {
+        return full_usage(tree, command)
+    }
+    let node = tree.commands[command]
+    let line = command_line(tree, command)
+    for index in used {
+        if !is_positional(node.params[index]) {
+            line.push(" ${param_label(node.params[index])}")
+        }
+    }
+    for index in 0..node.params.len() {
+        let param = node.params[index]
+        if !is_positional(param) { continue }
+        // clap shows an optional operand that was given as though it were required.
+        if used.contains(index) {
+            line.push(" <${param.value_name}>")
+        } else {
+            line.push(" ${positional_label(param)}")
+        }
+    }
+    line
+}
+
+priv fn rejection(message: str, tip: str, usage: str) -> Rejection {
+    let text = "error: $message\n\n"
+    if tip != "" {
+        text.push("  tip: $tip\n\n")
+    }
+    if usage != "" {
+        text.push("Usage: $usage\n\n")
+    }
+    text.push("For more information, try '--help'.\n")
+    Rejection { text }
+}
+
+/// Jaro similarity, the measure behind clap's suggestions.
+priv fn jaro(left: str, right: str) -> f64 {
+    let a = left.len()
+    let b = right.len()
+    if a == 0 && b == 0 { return 1.0 }
+    if a == 0 || b == 0 { return 0.0 }
+    let longest = if a > b { a } else { b }
+    let window = if longest >= 4 { longest / 2 - 1 } else { 0 }
+    let taken = Vec.filled(b, false)
+    let matched = Vec.new<u64>()
+    for i in 0..a {
+        let first = if i > window { i - window } else { 0 }
+        let end = if i + window + 1 < b { i + window + 1 } else { b }
+        for j in first..end {
+            if !taken[j] && left.byte(i) == right.byte(j) {
+                taken[j] = true
+                matched.push(i)
+                break
+            }
+        }
+    }
+    let matches = matched.len()
+    if matches == 0 { return 0.0 }
+    let transpositions = 0u64
+    let j = 0u64
+    for i in matched {
+        while !taken[j] {
+            j += 1
+        }
+        if left.byte(i) != right.byte(j) {
+            transpositions += 1
+        }
+        j += 1
+    }
+    let m = matches.to_f64()
+    (m / a.to_f64() + m / b.to_f64() + (m - (transpositions / 2).to_f64()) / m) / 3.0
+}
+
+/// Candidates that resemble `word`, least similar first.
+priv fn similar(word: str, candidates: [str]) -> Vec<str> {
+    let names = Vec.new<str>()
+    let scores = Vec.new<f64>()
+    for candidate in candidates {
+        let score = jaro(word, candidate)
+        if score <= 0.7 { continue }
+        let at = 0u64
+        while at < scores.len() && scores[at] <= score {
+            at += 1
+        }
+        let sorted_names = Vec.new<str>()
+        let sorted_scores = Vec.new<f64>()
+        for index in 0..=names.len() {
+            if index == at {
+                sorted_names.push(candidate.clone())
+                sorted_scores.push(score)
+            }
+            if index < names.len() {
+                sorted_names.push(names[index].clone())
+                sorted_scores.push(scores[index])
+            }
+        }
+        names = sorted_names
+        scores = sorted_scores
+    }
+    names
+}
+
+priv fn unrecognized(tree: Tree, command: u64, word: str, suggest: bool) -> Rejection {
+    let candidates = Vec.new<str>()
+    if suggest {
+        for child in child_indexes(tree, command) {
+            candidates.push(tree.commands[child].name.clone())
+        }
+        if command == 0 && tree.help_command {
+            candidates.push("help")
+        }
+    }
+    let close = similar(word, candidates.view_of())
+    let tip = ""
+    if close.len() == 1 {
+        tip = "a similar subcommand exists: '${close[0]}'"
+    } else if close.len() > 1 {
+        tip = "some similar subcommands exist: '${std.text.join(close, "', '")}'"
+    }
+    rejection("unrecognized subcommand '$word'", tip, full_usage(tree, command))
+}
+
+priv fn long_names(command: TreeCommand) -> Vec<str> {
+    let names = Vec.new<str>()
+    for param in command.params {
+        if param.long != "" {
+            names.push(param.long.clone())
+        }
+    }
+    names
+}
+
+priv fn has_positional(command: TreeCommand) -> bool {
+    for param in command.params {
+        if is_positional(param) { return true }
+    }
+    false
+}
+
+priv fn unknown_long(tree: Tree, command: u64, name: str, used: Vec<u64>, remaining: [str]) -> Rejection {
+    let node = tree.commands[command]
+    let message = "unexpected argument '--$name' found"
+    let names = long_names(node)
+    let close = similar(name, names.view_of())
+    if close.len() > 0 {
+        let best = close[close.len() - 1]
+        let suggested = used.clone()
+        for index in 0..node.params.len() {
+            if node.params[index].long == best && !suggested.contains(index) {
+                suggested.push(index)
+            }
+        }
+        return rejection(message, "a similar argument exists: '--$best'", smart_usage(tree, command, suggested))
+    }
+    let usage = smart_usage(tree, command, used)
+    // Of the commands named later on that have such a flag, clap picks the one named first.
+    let children = child_indexes(tree, command)
+    for word in remaining {
+        for child in children {
+            let sub = tree.commands[child]
+            if word != sub.name { continue }
+            let child_names = long_names(sub)
+            let found = similar(name, child_names.view_of())
+            if found.len() > 0 {
+                return rejection(message, "'${sub.name} --${found[found.len() - 1]}' exists", usage)
+            }
+        }
+    }
+    let tip = if has_positional(node) { "to pass '--$name' as a value, use '-- --$name'" } else { "" }
+    rejection(message, tip, usage)
+}
+
+priv fn unknown_short(tree: Tree, command: u64, name: str) -> Rejection {
+    let tip = if has_positional(tree.commands[command]) { "to pass '-$name' as a value, use '-- -$name'" } else { "" }
+    rejection("unexpected argument '-$name' found", tip, full_usage(tree, command))
+}
+
+priv fn possible_values(choices: Vec<str>) -> str {
+    if choices.len() == 0 { return "" }
+    "\n  [possible values: ${std.text.join(choices, ", ")}]"
+}
+
+priv fn value_required(param: TreeParam) -> Rejection {
+    rejection("a value is required for '${param_label(param)}' but none was supplied${possible_values(param.choices)}", "", "")
+}
+
+priv fn check_value(param: TreeParam, value: str) fails { Rejection } {
+    if value == "" && !param.allow_empty {
+        fail value_required(param)
+    }
+    if param.choices.len() > 0 && !param.choices.contains(value) {
+        let close = similar(value, param.choices.view_of())
+        let tip = if close.len() > 0 { "a similar value exists: '${close[close.len() - 1]}'" } else { "" }
+        fail rejection("invalid value '$value' for '${param_label(param)}'${possible_values(param.choices)}", tip, "")
+    }
+}
+
+/// Records an argument, moving a repeated one to the end as clap's override does.
+priv fn mark(used: Vec<u64>, index: u64) -> Vec<u64> {
+    let next = Vec.new<u64>()
+    for seen in used {
+        if seen != index {
+            next.push(seen)
+        }
+    }
+    next.push(index)
+    next
+}
+
+priv fn find_long(command: TreeCommand, name: str) -> Option<u64> {
+    for index in 0..command.params.len() {
+        if command.params[index].long != "" && command.params[index].long == name {
+            return .Some(index)
+        }
+    }
+    .None
+}
+
+priv fn find_short(command: TreeCommand, name: str) -> Option<u64> {
+    for index in 0..command.params.len() {
+        if command.params[index].short != "" && command.params[index].short == name {
+            return .Some(index)
+        }
+    }
+    .None
+}
+
+priv fn positional_at(command: TreeCommand, position: u64) -> Option<u64> {
+    let seen = 0u64
+    for index in 0..command.params.len() {
+        if is_positional(command.params[index]) {
+            if seen == position { return .Some(index) }
+            seen += 1
+        }
+    }
+    .None
+}
+
+/// A value accepted by the parser but not yet validated, or an option still without one. clap
+/// checks it when the next known argument starts, or at the end, so an unknown argument is
+/// reported first.
+priv struct Pending { index: u64, param: TreeParam, value: str, missing: bool }
+
+/// Checks the waiting values and records their arguments as `settled`.
+priv fn flush(mut pending: Vec<Pending>, mut settled: Vec<u64>) fails { Rejection } {
+    for next in pending {
+        if next.missing {
+            fail value_required(next.param)
+        }
+        check_value(next.param, next.value)?
+        if !settled.contains(next.index) {
+            settled.push(next.index)
+        }
+    }
+    pending.clear()
+}
+
+/// Whether the word after an option is its value rather than another argument.
+priv fn is_value_word(word: str) -> bool { word == "-" || !word.starts_with("-") }
+
+/// Walks `help a b` from the root.
+priv fn help_route(tree: Tree, names: [str]) -> TreeOutcome fails { Rejection } {
+    let count = tree.commands.len()
+    let command = 0u64
+    for name in names {
+        if command == 0 && name == "help" {
+            command = count
+            continue
+        }
+        if command < count {
+            let .Some(child) = find_child(tree, command, name) else {
+                fail unrecognized(tree, command, name, false)
+            }
+            command = child
+            continue
+        }
+        // Below `help`, clap offers a bare copy of the tree that includes `help` itself.
+        if command == count && name == "help" {
+            command = 2 * count
+            continue
+        }
+        let below = command - count
+        let found: Option<u64> = if below < count { find_child(tree, below, name) } else { .None }
+        let .Some(child) = found else {
+            // These pages have no help flag, so the diagnostic cannot point at one.
+            fail Rejection { text: "error: unrecognized subcommand '$name'\n\nUsage: ${full_usage(tree, command)}\n" }
+        }
+        command = count + child
+    }
+    .Help { command }
+}
+
+priv fn next_boundary(word: str, at: u64) -> u64 {
+    let end = at + 1
+    while end < word.len() && !word.is_char_boundary(end) {
+        end += 1
+    }
+    end
+}
+
+/// Parses one command level and everything below it.
+priv fn parse_level(tree: Tree, command: u64, args: [str], start: u64, mut values: Map<str, str>)
+    -> TreeOutcome fails { Rejection }
+{
+    let node = tree.commands[command]
+    let used = Vec.new<u64>()
+    let pending = Vec.new<Pending>()
+    // The arguments clap has finished with, which excludes a value it has yet to check.
+    let settled = Vec.new<u64>()
+    let position = 0u64
+    let literal = false
+    let index = start
+    let selected: Option<TreeOutcome> = .None
+    let children = child_indexes(tree, command)
+    while index < args.len() {
+        let arg = args[index]
+        index += 1
+        if !literal && arg == "--" {
+            literal = true
+            continue
+        }
+        if !literal && arg.starts_with("--") {
+            let body = arg[2..]
+            let pair = body.split_once("=") ?? std.text.Pair { before: body.clone(), after: "" }
+            let .Some(found) = find_long(node, pair.before) else {
+                fail unknown_long(tree, command, pair.before, used, args[index..])
+            }
+            let param = node.params[found]
+            if !takes_value(param) {
+                if body.contains("=") {
+                    // A repeated flag keeps its place here.
+                    used = settled.clone()
+                    if !used.contains(found) {
+                        used.push(found)
+                    }
+                    fail rejection("unexpected value '${pair.after}' for '--${param.long}' found; no more were expected", "", smart_usage(tree, command, used))
+                }
+                flush(mut pending, mut settled)?
+                if param.id == "help" {
+                    return .Help { command }
+                }
+                used = mark(used, found)
+                settled = mark(settled, found)
+                values.insert(param.id.clone(), "true")
+                continue
+            }
+            flush(mut pending, mut settled)?
+            let value = pair.after.clone()
+            if body.contains("=") {
+                check_value(param, value)?
+                settled = mark(settled, found)
+            } else {
+                if index >= args.len() || !is_value_word(args[index]) {
+                    pending.push(Pending { index: found, param: param.clone(), value: "", missing: true })
+                    continue
+                }
+                value = args[index].clone()
+                index += 1
+                pending.push(Pending { index: found, param: param.clone(), value: value.clone(), missing: false })
+            }
+            used = mark(used, found)
+            values.insert(param.id.clone(), value)
+            continue
+        }
+        if !literal && arg.len() > 1 && arg.starts_with("-") {
+            let at = 1u64
+            while at < arg.len() {
+                let end = next_boundary(arg, at)
+                let name = arg[at..end]
+                if name == "=" {
+                    fail unknown_short(tree, command, name)
+                }
+                let .Some(found) = find_short(node, name) else {
+                    fail unknown_short(tree, command, name)
+                }
+                let param = node.params[found]
+                at = end
+                flush(mut pending, mut settled)?
+                if !takes_value(param) {
+                    if param.id == "help" {
+                        return .Help { command }
+                    }
+                    used = mark(used, found)
+                    settled = mark(settled, found)
+                    values.insert(param.id.clone(), "true")
+                    continue
+                }
+                let attached = arg[at..].clone()
+                let value = if attached.starts_with("=") { attached[1..].clone() } else { attached.clone() }
+                if attached == "" {
+                    if index >= args.len() || !is_value_word(args[index]) {
+                        pending.push(Pending { index: found, param: param.clone(), value: "", missing: true })
+                        break
+                    }
+                    value = args[index].clone()
+                    index += 1
+                    pending.push(Pending { index: found, param: param.clone(), value: value.clone(), missing: false })
+                } else {
+                    check_value(param, value)?
+                    settled = mark(settled, found)
+                }
+                used = mark(used, found)
+                values.insert(param.id.clone(), value)
+                break
+            }
+            continue
+        }
+        if !literal && position == 0 {
+            if command == 0 && tree.help_command && arg == "help" {
+                return help_route(tree, args[index..])?
+            }
+            if find_child(tree, command, arg) is .Some(child) {
+                selected = .Some(parse_level(tree, child, args, index, mut values)?)
+                break
+            }
+        }
+        if positional_at(node, position) is .Some(found) {
+            flush(mut pending, mut settled)?
+            pending.push(Pending { index: found, param: node.params[found].clone(), value: arg.clone(), missing: false })
+            used = mark(used, found)
+            values.insert(node.params[found].id.clone(), arg.clone())
+            position += 1
+            continue
+        }
+        let named = find_child(tree, command, arg).is_some() || (command == 0 && tree.help_command && arg == "help")
+        if literal && named {
+            fail rejection("unexpected argument '$arg' found", "subcommand '$arg' exists; to use it, remove the '--' before it", full_usage(tree, command))
+        }
+        if children.len() > 0 && position == 0 {
+            fail unrecognized(tree, command, arg, true)
+        }
+        fail rejection("unexpected argument '$arg' found", "", full_usage(tree, command))
+    }
+    flush(mut pending, mut settled)?
+    // Help ends parsing before the commands above it are validated.
+    if selected is .Some(.Help { command: chosen }) {
+        return .Help { command: chosen }
+    }
+    // A selected command has already validated itself. Its own errors come first.
+    if selected.is_none() {
+        let missing = Vec.new<str>()
+        let wanted = used.clone()
+        for found in 0..node.params.len() {
+            if node.params[found].required && !used.contains(found) {
+                missing.push("\n  ${param_label(node.params[found])}")
+                wanted.push(found)
+            }
+        }
+        if missing.len() > 0 {
+            fail rejection("the following required arguments were not provided:${std.text.join(missing, "")}", "", smart_usage(tree, command, wanted))
+        }
+    }
+    for found in used {
+        if node.params[found].exclusive && used.len() > 1 {
+            fail rejection("the argument '${param_label(node.params[found])}' cannot be used with one or more of the other specified arguments", "", full_usage(tree, command))
+        }
+    }
+    let .Some(outcome) = selected else { return .Run { command, values: values.clone() } }
+    match outcome {
+        .Run { command: chosen, .. } => .Run { command: chosen, values: values.clone() },
+        .Help { command: chosen } => .Help { command: chosen },
+        .Reject { text } => .Reject { text: text.clone() },
+    }
+}
+
+/// Parses the arguments that follow the executable name.
+pub fn parse_tree(tree: Tree, args: [str]) -> TreeOutcome {
+    let values = Map.new<str, str>()
+    try { parse_level(tree, 0, args, 0, mut values)? } catch {
+        Rejection { text } => .Reject { text: text.clone() },
+    }
+}
+
+/// Splits at spaces only, keeping each run of spaces with the word after it, so aligned text keeps
+/// its shape. A width of zero leaves everything on one line.
+priv fn wrap_words(first: str, text: str, cont: str, width: u64) -> Vec<str> {
+    let lines = Vec.new<str>()
+    if width == 0 {
+        lines.push("$first$text")
+        return lines
+    }
+    let line = "$first"
+    let empty = first == cont || first.trim() == ""
+    let at = 0u64
+    while at < text.len() {
+        let start = at
+        while start < text.len() && text.byte(start) == ' ' {
+            start += 1
+        }
+        let end = start
+        while end < text.len() && text.byte(end) != ' ' {
+            end += 1
+        }
+        let gap = text[at..start]
+        let word = text[start..end]
+        at = end
+        if !empty && std.text.str_width(line) + std.text.str_width(gap) + std.text.str_width(word) > width {
+            lines.push(line.clone())
+            line = "$cont"
+            empty = true
+        }
+        if !empty {
+            line.push(gap)
+        }
+        line.push(word)
+        empty = false
+    }
+    lines.push(line)
+    lines
+}
+
+priv fn leading_spaces(line: str) -> u64 {
+    let at = 0u64
+    while at < line.len() && line.byte(at) == ' ' {
+        at += 1
+    }
+    at
+}
+
+priv fn trim_spaces_end(line: str) -> str {
+    let end = line.len()
+    while end > 0 && line.byte(end - 1) == ' ' {
+        end -= 1
+    }
+    line[..end].clone()
+}
+
+priv fn wrap_line(line: str, width: u64) -> str {
+    if width == 0 { return line.clone() }
+    let trimmed = trim_spaces_end(line)
+    let indent = leading_spaces(trimmed)
+    std.text.join(wrap_words(trimmed[..indent], trimmed[indent..], trimmed[..indent], width), "\n")
+}
+
+priv struct HelpRow {
+    label: str,
+    description: str,
+    /// Starts every continuation line, so branch lines stay unbroken beside wrapped text.
+    rail: str,
+}
+
+priv fn add_row(mut rows: Vec<HelpRow>, label: str, description: str, rail: str) {
+    rows.push(HelpRow { label: label.clone(), description: description.clone(), rail: rail.clone() })
+}
+
+priv fn push_lines(mut out: str, lines: Vec<str>) {
+    for line in lines {
+        out.push(trim_spaces_end(line))
+        out.push("\n")
+    }
+}
+
+/// The description stays in its column while the column is wide enough to read, and otherwise
+/// moves under the label.
+priv fn render_row(row: HelpRow, column: u64, width: u64, mut out: str) {
+    let indent = leading_spaces(row.label)
+    let labels = wrap_words(row.label[..indent], row.label[indent..], "${row.rail}  ", width)
+    if row.description == "" {
+        push_lines(mut out, labels)
+        return
+    }
+    if width > 0 && (width < column + 20 || labels.len() > 1) {
+        let prefix = "${row.rail}    "
+        push_lines(mut out, labels)
+        push_lines(mut out, wrap_words(prefix, row.description, prefix, width))
+        return
+    }
+    let label = labels[labels.len() - 1]
+    let used = std.text.str_width(label)
+    let pad = if column > used + 2 { column - used } else { 2 }
+    let rail_width = std.text.str_width(row.rail)
+    let rail_pad = if column > rail_width { column - rail_width } else { 0 }
+    let first = "$label${std.text.repeat(" ", pad)}"
+    let cont = "${row.rail}${std.text.repeat(" ", rail_pad)}"
+    push_lines(mut out, wrap_words(first, row.description, cont, width))
+}
+
+priv fn widest(rows: Vec<HelpRow>) -> u64 {
+    let most = 0u64
+    for row in rows {
+        let cells = std.text.str_width(row.label)
+        if cells > most { most = cells }
+    }
+    most
+}
+
+priv fn append_block(mut out: str, heading: str, rows: Vec<HelpRow>, column: u64, width: u64) {
+    if rows.len() == 0 { return }
+    out.push("\n")
+    out.push(wrap_line("$heading:", width))
+    out.push("\n")
+    for row in rows {
+        render_row(row, column, width, mut out)
+    }
+}
+
+priv struct TreeEntry {
+    name: str,
+    label: str,
+    summary: str,
+    depth: u64,
+    last: bool,
+}
+
+/// The commands below `command` in display order. The `help` page repeats the root's commands
+/// without their arguments and adds itself.
+priv fn entries(tree: Tree, command: u64, depth: u64, bare: bool, with_help: bool, mut out: Vec<TreeEntry>) {
+    let children = child_indexes(tree, command)
+    for at in 0..children.len() {
+        let node = tree.commands[children[at]]
+        out.push(TreeEntry {
+            name: node.name.clone(),
+            label: if bare { node.name.clone() } else { command_label(node) },
+            summary: node.about.clone(),
+            depth,
+            last: at + 1 == children.len() && !with_help,
+        })
+        entries(tree, children[at], depth + 1, bare, false, mut out)
+    }
+    if with_help {
+        out.push(TreeEntry { name: "help", label: "help", summary: help_about(), depth, last: true })
+    }
+}
+
+priv fn help_about() -> str { "Print this message or the help of the given subcommand(s)" }
+
+priv fn page_entries(tree: Tree, command: u64) -> Vec<TreeEntry> {
+    let found = Vec.new<TreeEntry>()
+    let count = tree.commands.len()
+    if command < count {
+        entries(tree, command, 0, false, false, mut found)
+    } else if command == count {
+        entries(tree, 0, 0, true, true, mut found)
+    } else if command < 2 * count {
+        entries(tree, command - count, 0, true, false, mut found)
+    }
+    found
+}
+
+/// The one-line description of a page, including the `help` command's pages.
+priv fn page_about(tree: Tree, command: u64) -> str {
+    let count = tree.commands.len()
+    if command < count {
+        return tree.commands[command].about.clone()
+    }
+    if command == count || command == 2 * count {
+        return help_about()
+    }
+    tree.commands[command - count].about.clone()
+}
+
+priv fn value_suffix(param: TreeParam) -> str {
+    match param.default {
+        .Some(value) => " (default: \"$value\")",
+        .None => "",
+    }
+}
+
+priv fn human_page(tree: Tree, command: u64, width: u64) -> str {
+    let about = page_about(tree, command)
+    let params = Vec.new<TreeParam>()
+    if command < tree.commands.len() {
+        let node = tree.commands[command]
+        about = if node.long_about != "" { node.long_about.clone() } else { node.about.clone() }
+        params = node.params.clone()
+    }
+    let out = ""
+    if about != "" {
+        out.push(wrap_line(about, width))
+        out.push("\n\n")
+    }
+    out.push("Usage:\n")
+    out.push(wrap_line("  ${full_usage(tree, command)}", width))
+    out.push("\n")
+
+    let arguments = Vec.new<HelpRow>()
+    for param in params {
+        if !is_positional(param) { continue }
+        let description = param.help.clone()
+        if param.choices.len() > 0 {
+            description.push(" [possible: ${std.text.join(param.choices, ", ")}]")
+        }
+        add_row(mut arguments, "  ${positional_label(param)}", description, "")
+    }
+    let commands = Vec.new<HelpRow>()
+    // Each depth's rail, built as the walk descends.
+    let rails: Vec<str> = [""]
+    for entry in page_entries(tree, command) {
+        while rails.len() > entry.depth + 1 {
+            let _ = rails.pop() ?? ""
+        }
+        let prefix = rails[entry.depth].clone()
+        let branch = if entry.last { "╰─ " } else { "├─ " }
+        let rail = "$prefix${if entry.last { "   " } else { "│  " }}"
+        add_row(mut commands, "$prefix$branch${entry.label}", entry.summary, rail)
+        rails.push(rail)
+    }
+    let column = widest(arguments)
+    if widest(commands) > column { column = widest(commands) }
+    if column < 20 { column = 20 }
+    column += 2
+    append_block(mut out, "Arguments", arguments, column, width)
+    append_block(mut out, "Available Commands", commands, column, width)
+
+    let local = Vec.new<HelpRow>()
+    let global = Vec.new<HelpRow>()
+    for param in params {
+        if is_positional(param) { continue }
+        let label = if param.short != "" && param.long != "" {
+            "  -${param.short}, --${param.long}"
+        } else if param.long != "" {
+            "  --${param.long}"
+        } else {
+            "  -${param.short}"
+        }
+        if takes_value(param) {
+            label.push(" <${param.value_name}>")
+        }
+        let description = "${param.help}${value_suffix(param)}"
+        if param.choices.len() > 0 {
+            description.push(" [possible: ${std.text.join(param.choices, ", ")}]")
+        }
+        if param.global {
+            add_row(mut global, label, description, "    ")
+        } else {
+            add_row(mut local, label, description, "    ")
+        }
+    }
+    let flag_column = widest(local)
+    if widest(global) > flag_column { flag_column = widest(global) }
+    flag_column += 2
+    append_block(mut out, "Flags", local, flag_column, width)
+    append_block(mut out, "Global Flags", global, flag_column, width)
+    if commands.len() > 0 {
+        out.push("\n")
+        out.push(wrap_line("Use \"${command_line(tree, command)} [command] --help\" for more information about a command.", width))
+        out.push("\n")
+    }
+    out
+}
+
+priv fn agent_page(tree: Tree, command: u64) -> str {
+    let about = page_about(tree, command)
+    let long_about = ""
+    let params = Vec.new<TreeParam>()
+    if command < tree.commands.len() {
+        let node = tree.commands[command]
+        long_about = node.long_about.clone()
+        params = node.params.clone()
+    }
+    let out = ""
+    if tree.skill {
+        out.push("ALERT: Agents must read `AGENT=1 ${tree.commands[0].name} skill` before using this tool.\n")
+    }
+    out.push("command: ${command_line(tree, command)}\n")
+    if about != "" { out.push("summary: $about\n") }
+    if long_about != "" && long_about != about { out.push("description: $long_about\n") }
+    out.push("usage: ${full_usage(tree, command)}\n")
+    let arguments = ""
+    let choices = ""
+    let flags = ""
+    for param in params {
+        if is_positional(param) {
+            arguments.push("  - ${positional_label(param)}: ${param.help}\n")
+            for choice in param.choices {
+                choices.push("  - $choice\n")
+            }
+            continue
+        }
+        let label = if param.short != "" && param.long != "" {
+            "-${param.short}, --${param.long}"
+        } else if param.long != "" {
+            "--${param.long}"
+        } else {
+            "-${param.short}"
+        }
+        let values = if param.choices.len() > 0 { " (values: ${std.text.join(param.choices, ",")})" } else { "" }
+        flags.push("  $label ${param.kind}: ${param.help}${value_suffix(param)}$values\n")
+    }
+    if arguments != "" { out.push("args:\n$arguments") }
+    if choices != "" { out.push("valid_args:\n$choices") }
+    let commands = page_entries(tree, command)
+    if commands.len() > 0 {
+        out.push("subcommands:\n")
+        for entry in commands {
+            out.push("${std.text.repeat("  ", entry.depth + 1)}- ${entry.label}: ${entry.summary}\n")
+        }
+    }
+    if flags != "" { out.push("flags:\n$flags") }
+    out
+}
+
+/// Renders a help page. Agent text ignores `width`, and a width of zero leaves human text unwrapped.
+pub fn tree_help(tree: Tree, command: u64, mode: Mode, width: u64) -> str {
+    let page = if mode == .Agent { agent_page(tree, command) } else { human_page(tree, command, width) }
+    // Spaces a caller's text left at line ends are invisible, so they are removed.
+    let lines = page.split("\n")
+    let trimmed = Vec.new<str>()
+    for line in lines {
+        trimmed.push(trim_spaces_end(line))
+    }
+    std.text.join(trimmed, "\n")
+}

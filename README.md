@@ -34,6 +34,24 @@ Use `render_spec(spec, cmd, level, mode, options)` when you only need help for a
 
 Use `mode_from_env()` for agent mode and `terminal_options(columns, options)` to honor a positive `COLUMNS` override while preserving the help catalog. Pass the width measured by your application, or zero for unwrapped help when the width is unknown. An application that measures stdout with Blood's TTY service declares its own TTY capability.
 
+## Match a Rust command kit CLI
+
+`setup` renders Blood's native help layout and `std.cli` diagnostics. A port of a CLI built on [cli-command-kit-rust](https://github.com/alexgorbatchev/cli-command-kit-rust) declares a `Tree` instead. `parse_tree` accepts the arguments, and `tree_help` and the `Reject` text reproduce the Rust kit's human and agent help and clap's usage diagnostics. A process exits 1 after a rejection, as the Rust CLIs do.
+
+```blood
+let tree = cli_command_kit.Tree { commands: [
+    cli_command_kit.TreeCommand { name: "notes", about: "Manage notes", params: [
+        cli_command_kit.TreeParam { id: "help", short: "h", long: "help", help: "Print help" },
+    ] },
+    cli_command_kit.TreeCommand { name: "show", about: "Show one note", params: [
+        cli_command_kit.TreeParam { id: "file", value_name: "file", kind: "path", required: true, help: "Note to show" },
+        cli_command_kit.TreeParam { id: "help", short: "h", long: "help", help: "Print help" },
+    ] },
+] }
+```
+
+Command 0 is the root and `parent` defaults to it. List every parameter a command accepts, including global ones, in the order help shows them. `tree_help` takes the terminal width to wrap to; zero leaves human text unwrapped. The tree covers flags, single-value options, positionals, closed value sets, and subcommands. Repeated or counted values, aliases, environment fallbacks, and completion scripts are not part of it.
+
 ## Development
 
 Run `just setup` and `just check` with Blood 0.0.26 on `PATH`, or set `BLOOD_BIN` to its executable. The smoke suite builds the demo and tests the skill installer against an isolated local Git fixture.

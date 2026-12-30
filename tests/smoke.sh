@@ -79,6 +79,11 @@ ln -s absent "$collision/notes"
 expect_failure 1 1 skill install "$collision"
 test -L "$collision/notes"
 
+# A target that is not a directory is reported as such.
+printf '%s\n' x > "$scratch/file-target"
+expect_failure 1 1 skill install "$scratch/file-target"
+grep -qi 'not a directory' "$scratch/stderr"
+
 # Broken source and an invalid checked-out skill must both leave no staging debris.
 GIT_CONFIG_KEY_0="url.file://$scratch/does-not-exist.insteadOf" \
     expect_failure 1 1 skill install "$scratch/failed"
@@ -89,7 +94,7 @@ ln -s references/original.md "$scratch/source/skills/notes/SKILL.md"
 git -C "$scratch/source" add skills
 git -C "$scratch/source" -c user.name=Fixture -c user.email=fixture@example.com commit -qm invalid
 expect_failure 0 1 skill install "$scratch/invalid"
-grep -q 'must contain a regular' "$scratch/stderr"
+grep -q 'does not contain a skill directory with a regular SKILL.md' "$scratch/stderr"
 test -z "$(ls -A "$scratch/invalid")"
 
 printf '%s\n' 'ok: native CLI and offline Git installer'

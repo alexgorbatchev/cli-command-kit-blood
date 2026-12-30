@@ -1,0 +1,77 @@
+namespace cli_command_kit
+
+// The expected pages and diagnostics are the Rust command kit's output for the same tree.
+
+priv fn sample_flag(id: str, short: str, help: str, global: bool) -> TreeParam {
+    TreeParam { id: id.clone(), short: short.clone(), long: id.clone(), help: help.clone(), default: .Some("false"), global }
+}
+
+priv fn sample_tree() -> Tree {
+    Tree {
+        commands: [
+            TreeCommand { name: "notes", about: "Manage notes", params: [
+                sample_flag("quiet", "q", "Say less", true),
+                TreeParam { id: "version", short: "v", long: "version", help: "Show the version", default: .Some("false"), exclusive: true },
+                TreeParam { id: "help", short: "h", long: "help", help: "Print help" },
+            ] },
+            TreeCommand { name: "show", about: "Show one note", params: [
+                TreeParam { id: "file", value_name: "file", kind: "path", required: true, help: "Note to show" },
+                TreeParam { id: "copy", value_name: "copy", kind: "path", help: "Where to copy it" },
+                TreeParam { id: "output", short: "o", long: "output", value_name: "path", kind: "path", help: "Write here" },
+                sample_flag("quiet", "q", "Say less", true),
+                TreeParam { id: "style", long: "style", value_name: "style", kind: "string", help: "Look", default: .Some("plain"), choices: ["plain", "bold"] },
+                TreeParam { id: "help", short: "h", long: "help", help: "Print help" },
+            ] },
+        ],
+    }
+}
+
+priv fn diagnostic(args: Vec<str>) -> str {
+    match parse_tree(sample_tree(), args.view_of()) {
+        .Reject { text } => text.clone(),
+        _ => "accepted",
+    }
+}
+
+priv fn page(args: Vec<str>, mode: Mode, width: u64) -> str {
+    match parse_tree(sample_tree(), args.view_of()) {
+        .Help { command } => tree_help(sample_tree(), command, mode, width),
+        _ => "not help",
+    }
+}
+
+test "declared pages follow the Rust kit layout for people" {
+    assert page(["show", "--help"], .Human, 0) == "Show one note\n\nUsage:\n  notes show [OPTIONS] <file> [copy]\n\nArguments:\n  <file>              Note to show\n  [copy]              Where to copy it\n\nFlags:\n  -o, --output <path>  Write here\n  --style <style>      Look (default: \"plain\") [possible: plain, bold]\n  -h, --help           Print help\n\nGlobal Flags:\n  -q, --quiet          Say less (default: \"false\")\n"
+    assert page(["--help"], .Human, 0) == "Manage notes\n\nUsage:\n  notes [OPTIONS] [COMMAND]\n\nAvailable Commands:\n╰─ show <file> [copy]  Show one note\n\nFlags:\n  -v, --version  Show the version (default: \"false\")\n  -h, --help     Print help\n\nGlobal Flags:\n  -q, --quiet    Say less (default: \"false\")\n\nUse \"notes [command] --help\" for more information about a command.\n"
+}
+
+test "narrow human pages move descriptions under their labels" {
+    assert page(["show", "-h"], .Human, 30) == "Show one note\n\nUsage:\n  notes show [OPTIONS] <file>\n  [copy]\n\nArguments:\n  <file>\n    Note to show\n  [copy]\n    Where to copy it\n\nFlags:\n  -o, --output <path>\n        Write here\n  --style <style>\n        Look (default:\n        \"plain\") [possible:\n        plain, bold]\n  -h, --help\n        Print help\n\nGlobal Flags:\n  -q, --quiet\n        Say less (default:\n        \"false\")\n"
+}
+
+test "declared pages follow the Rust kit layout for agents" {
+    assert page(["help", "show"], .Agent, 30) == "command: notes show\nsummary: Show one note\nusage: notes show [OPTIONS] <file> [copy]\nargs:\n  - <file>: Note to show\n  - [copy]: Where to copy it\nflags:\n  -o, --output path: Write here\n  -q, --quiet bool: Say less (default: \"false\")\n  --style string: Look (default: \"plain\") (values: plain,bold)\n  -h, --help bool: Print help\n"
+    assert page(["help", "help", "show"], .Agent, 0) == "command: notes help show\nsummary: Show one note\nusage: notes help show\n"
+}
+
+test "argument errors are worded as clap words them" {
+    assert diagnostic(["shwo"]) == "error: unrecognized subcommand 'shwo'\n\n  tip: a similar subcommand exists: 'show'\n\nUsage: notes [OPTIONS] [COMMAND]\n\nFor more information, try '--help'.\n"
+    assert diagnostic(["show"]) == "error: the following required arguments were not provided:\n  <file>\n\nUsage: notes show <file> [copy]\n\nFor more information, try '--help'.\n"
+    assert diagnostic(["show", "a", "b", "--stile"]) == "error: unexpected argument '--stile' found\n\n  tip: a similar argument exists: '--style'\n\nUsage: notes show --style <style> <file> <copy>\n\nFor more information, try '--help'.\n"
+    assert diagnostic(["show", "a", "--style", "blod"]) == "error: invalid value 'blod' for '--style <style>'\n  [possible values: plain, bold]\n\n  tip: a similar value exists: 'bold'\n\nFor more information, try '--help'.\n"
+    assert diagnostic(["show", "a", "-o"]) == "error: a value is required for '--output <path>' but none was supplied\n\nFor more information, try '--help'.\n"
+    assert diagnostic(["-v", "-q"]) == "error: the argument '--version' cannot be used with one or more of the other specified arguments\n\nUsage: notes [OPTIONS] [COMMAND]\n\nFor more information, try '--help'.\n"
+}
+
+test "an unknown argument is reported before a waiting value is checked" {
+    assert diagnostic(["show", "a", "--style", "blod", "--nope"]).starts_with("error: unexpected argument '--nope' found")
+    assert diagnostic(["show", "a", "--style", "blod", "-q"]).starts_with("error: invalid value 'blod'")
+}
+
+test "accepted arguments keep the last value and reach their command" {
+    let .Run { command, values } = parse_tree(sample_tree(), ["-q", "show", "-oone", "--output=two", "--", "-n"]) else { assert false; return }
+    assert command == 1
+    assert values.lookup("output") == .Some("two")
+    assert values.lookup("file") == .Some("-n")
+    assert values.contains("quiet")
+}

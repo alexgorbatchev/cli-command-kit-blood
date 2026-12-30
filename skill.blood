@@ -35,7 +35,8 @@ fn validate_skill(source: SkillSource, name: str) -> () fails { SetupError } {
     }
 }
 
-fn skill_instructions(source: SkillSource, name: str) -> str {
+/// The text the `skill` command prints.
+pub fn skill_instructions(source: SkillSource, name: str) -> str {
     let repo = source.repository
     let branch = source.branch
     "Install the $name skill using the Skills CLI:\n\n  npx skills add $repo --skill $name\n\nSkill:\n\n  https://github.com/$repo/tree/$branch/skills/$name\n"
@@ -48,8 +49,11 @@ pub fn install_skill(source: SkillSource, cli_name: str, target: str) -> str
     needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { SetupError, InstallError, std.sys.IoError } {
     validate_skill(source, cli_name)?
     let destination = std.path.join(target, cli_name)
-    if std.sys.Fs.exists(destination)? {
-        fail InstallError { message: "skill destination already exists: $destination" }
+    // Look at the entry itself: a dangling link occupies it too, and a parent that is not a
+    // directory is reported as such.
+    match (try std.sys.Fs.lstat(destination)) {
+        .Ok(_) => fail InstallError { message: "skill destination already exists: $destination" },
+        .Err(error) => if error.kind != .NotFound { fail error },
     }
     std.sys.Fs.make_dir_all(target)?
     let stage = std.r#test.TempDir.new_in(target, "skill-install")?
@@ -67,7 +71,7 @@ pub fn install_skill(source: SkillSource, cli_name: str, target: str) -> str
     let skill_file = std.path.join(installed, "SKILL.md")
     if std.sys.Fs.stat(skills)?.kind != .Dir || std.sys.Fs.stat(installed)?.kind != .Dir ||
         !std.sys.Fs.exists(skill_file)? || std.sys.Fs.stat(skill_file)?.kind != .File {
-        fail InstallError { message: "the configured branch must contain a regular skills/$cli_name/SKILL.md" }
+        fail InstallError { message: "the configured GitHub branch does not contain a skill directory with a regular SKILL.md" }
     }
     let entries = std.sys.Fs.list(installed)?
     // A rename at the final destination could replace an empty directory on POSIX.
@@ -108,7 +112,12 @@ fn git(move args: Vec<str>, action: str) -> ()
     std.sys.timeout(mut cmd, 120_000_000_000)
     let result = std.sys.Process.run_status(cmd)?
     if result.status != (std.sys.Exit.Code { code: 0 }) {
-        fail InstallError { message: "Git could not $action" }
+        let status = match result.status {
+            .Code { code } => "exit status: $code",
+            .Signal { number } => "signal: $number",
+            _ => "unknown status",
+        }
+        fail InstallError { message: "Git could not $action ($status)" }
     }
 }
 
