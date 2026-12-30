@@ -27,6 +27,36 @@ fn printed(app: App, move words: Vec<str>, mode: Mode, width: u64) -> Response {
     }
 }
 
+test "rendering an existing spec retains its routes and help catalog" {
+    let spec = cli.root("notes", "Manage notes")
+    let _ = cli.sub(mut spec, cli.ROOT_CMD, "help", "Show the consumer reference")
+    let completion = cli.sub(mut spec, cli.ROOT_CMD, "completion", "Manage completion records")
+    let _ = cli.arg(mut spec, completion, "id", .One, cli.Attrs {
+        role: .Positional { value_name: "ID" },
+    })
+    let hidden = cli.sub(mut spec, cli.ROOT_CMD, "private", "Internal route")
+    cli.hide(mut spec, hidden)
+    let options = HelpOptions { width: 44 }
+    let _ = options.catalog.insert(cli.ROOT_CMD, HelpInfo { summary: "Find a note" })
+    let page = render_spec(spec, cli.ROOT_CMD, .Long, .Human, options)?
+    assert page.contains("completion <ID>")
+    assert page.contains("Show the consumer reference")
+    assert !page.contains("Generate a shell completion script")
+    assert !page.contains("Internal route")
+    let agent = render_spec(spec, cli.ROOT_CMD, .Long, .Agent, options)?
+    options.width = 120
+    assert agent == render_spec(spec, cli.ROOT_CMD, .Long, .Agent, options)?
+    assert agent.contains("summary: Find a note")
+}
+
+test "explicit terminal sizing honors only positive valid overrides" {
+    assert width_or(" 44 ", 90) == 44
+    assert width_or("0", 90) == 90
+    assert width_or("invalid", 90) == 90
+    assert width_or("18446744073709551616", 90) == 90
+    assert width_or("", 0) == 0
+}
+
 test "help routes and alias select the same full native reference" {
     let app = fixture()?
     let flag = printed(app, ["documents", "inspect", "--help"], .Agent, 40)

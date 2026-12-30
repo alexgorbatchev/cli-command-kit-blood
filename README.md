@@ -28,6 +28,12 @@ Pass your completed `cli.Spec` to `cli_command_kit.setup`. Use `parse_env` for p
 
 Help and completion routes are enabled by default. Set `Options.skill` to a `SkillSource` to add the skill routes. The repository is specified as `owner/repo`, the branch is explicit, and the source directory is `skills`. Installation needs Git on `PATH`. Agent mode recognizes `1`, `true`, and `yes`, ignoring case and enclosing whitespace. Human help uses a width supplied by the caller, or by `terminal_width()` using `COLUMNS` with a default of 100 columns. `write` returns 0 for success, 1 for operational errors, and 2 for argument errors. It writes diagnostics to stderr and propagates stream write failures.
 
+## Render help for an existing command tree
+
+Use `render_spec(spec, cmd, level, mode, options)` when you only need help for a native `cli.Spec`. It preserves the command tree you defined. Use `render_help(app, cmd, level, mode, options)` for an app already configured with `setup`.
+
+Use `mode_from_env()` for agent mode and `terminal_options(columns, options)` to honor a positive `COLUMNS` override while preserving the help catalog. Pass the width measured by your application, or zero for unwrapped help when the width is unknown. An application that measures stdout with Blood's TTY service declares its own TTY capability.
+
 ## Development
 
 Run `just setup` and `just check` with Blood 0.0.26 on `PATH`, or set `BLOOD_BIN` to its executable. The smoke suite builds the demo and tests the skill installer against an isolated local Git fixture.

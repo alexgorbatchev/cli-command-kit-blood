@@ -14,11 +14,22 @@ pub struct HelpOptions {
 }
 
 pub fn terminal_width() -> u64 needs { std.sys.Env } {
-    let width = std.sys.Env.var("COLUMNS") ?? ""
+    width_or(std.sys.Env.var("COLUMNS") ?? "", 100)
+}
+
+/// Apply a positive COLUMNS override to the caller's terminal width.
+/// Pass zero when the width is unknown and human help should stay unwrapped.
+pub fn terminal_options(terminal_columns: u64, move options: HelpOptions)
+    -> HelpOptions needs { std.sys.Env } {
+    options.width = width_or(std.sys.Env.var("COLUMNS") ?? "", terminal_columns)
+    options
+}
+
+fn width_or(value: str, fallback: u64) -> u64 {
     try {
-        let n = std.num.parse_u64(width.trim())?
-        if n > 0 { n } else { 100 }
-    } catch { std.Malformed { .. } | std.Overflow {} => 100 }
+        let n = std.num.parse_u64(value.trim())?
+        if n > 0 { n } else { fallback }
+    } catch { std.Malformed { .. } | std.Overflow {} => fallback }
 }
 
 struct Child {
@@ -257,6 +268,14 @@ fn append_wrapped(text: str, column: u64, continuation: str, width: u64, mut out
         out.push(word)
         cells = cells + word_width
     }
+}
+
+/// Render help for an existing native spec with no generated routes.
+/// The selected command ID must come from that spec.
+pub fn render_spec(spec: cli.Spec, cmd: cli.CmdId, level: cli.HelpLevel, mode: Mode, opts: HelpOptions)
+    -> str fails { SetupError } {
+    let app = setup(spec.clone(), Options { help_command: false, completion_command: false })?
+    render_help(app, cmd, level, mode, opts)
 }
 
 /// Render the entire visible command inventory and the native reference for a selected command.
