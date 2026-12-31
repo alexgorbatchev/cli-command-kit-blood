@@ -75,3 +75,43 @@ test "accepted arguments keep the last value and reach their command" {
     assert values.lookup("file") == .Some("-n")
     assert values.contains("quiet")
 }
+
+priv fn small_number(raw: str) -> str { if raw == "1" { "" } else { "not one" } }
+
+priv fn strict_tree() -> Tree {
+    Tree { single_use: true, commands: [
+        TreeCommand { name: "pack", about: "Pack files", params: [
+            TreeParam { id: "inputs", value_name: "INPUT", kind: "path", required: true, multiple: true, help: "Files" },
+            TreeParam { id: "output", long: "output", value_name: "FILE", kind: "path", required: true, help: "Archive" },
+            TreeParam { id: "level", long: "level", value_name: "level", placeholder: "uint8", kind: "uint8", help: "Level", check: .Some(small_number) },
+            TreeParam { id: "shift", long: "shift", value_name: "shift", kind: "int64", help: "Shift", allow_hyphen: true },
+            TreeParam { id: "tag", long: "tag", value_name: "tag", kind: "string", help: "Tag", multiple: true },
+            TreeParam { id: "sign", long: "sign", help: "Sign", requiring: ["key"] },
+            TreeParam { id: "key", long: "key", value_name: "KEY", kind: "string", help: "Key", required_when: "level=1" },
+            TreeParam { id: "plain", long: "plain", help: "Plain", conflicts: ["sign"] },
+        ] },
+    ] }
+}
+
+priv fn refusal(args: [str]) -> str {
+    match parse_tree(strict_tree(), args) {
+        .Reject { text } => text.clone(),
+        _ => "accepted",
+    }
+}
+
+test "repeatable arguments keep every value and others may appear once" {
+    let .Run { values, .. } = parse_tree(strict_tree(), ["a", "--tag", "x", "b", "--tag=y", "--output", "o", "--shift", "-2"]) else { assert false; return }
+    assert values.lookup("inputs") == .Some("a\0b")
+    assert values.lookup("tag") == .Some("x\0y")
+    assert values.lookup("shift") == .Some("-2")
+    assert refusal(["a", "--output", "o", "--output", "p"]) == "error: the argument '--output <FILE>' cannot be used multiple times\n\nUsage: pack [OPTIONS] --output <FILE> <INPUT>...\n\nFor more information, try '--help'.\n"
+}
+
+test "requirements and conflicts are named as clap names them" {
+    assert refusal([]) == "error: the following required arguments were not provided:\n  --output <FILE>\n  <INPUT>...\n\nUsage: pack --output <FILE> <INPUT>...\n\nFor more information, try '--help'.\n"
+    assert refusal(["a", "--output", "o", "--sign"]) == "error: the following required arguments were not provided:\n  --key <KEY>\n\nUsage: pack --output <FILE> --key <KEY> --sign <INPUT>...\n\nFor more information, try '--help'.\n"
+    assert refusal(["a", "--level", "1", "--output", "o"]) == "error: the following required arguments were not provided:\n  --key <KEY>\n\nUsage: pack --output <FILE> --level <level> --key <KEY> <INPUT>...\n\nFor more information, try '--help'.\n"
+    assert refusal(["a", "--plain", "--sign"]).starts_with("error: the argument '--plain' cannot be used with '--sign'\n")
+    assert refusal(["a", "--level", "2"]).starts_with("error: invalid value '2' for '--level <level>': not one\n")
+}

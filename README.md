@@ -52,6 +52,8 @@ let tree = cli_command_kit.Tree { commands: [
 
 Command 0 is the root and `parent` defaults to it. List every parameter a command accepts, including global ones, in the order help shows them. `tree_help` takes the terminal width to wrap to; zero leaves human text unwrapped. The tree covers flags, single-value options, positionals, closed value sets, and subcommands. Repeated or counted values, aliases, environment fallbacks, and completion scripts are not part of it.
 
+Arguments can also repeat (`multiple`), require or exclude other arguments (`requiring`, `conflicts`, `required_unless`, `required_when`), validate their value (`check`), and accept values that start with a hyphen (`allow_hyphen`). `Tree.single_use` rejects a repeated argument, as clap does by default.
+
 ## Development
 
 Run `just setup` and `just check` with Blood 0.0.26 on `PATH`, or set `BLOOD_BIN` to its executable. The smoke suite builds the demo and tests the skill installer against an isolated local Git fixture.

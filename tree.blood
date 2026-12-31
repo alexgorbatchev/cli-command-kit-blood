@@ -17,6 +17,25 @@ pub struct TreeParam {
     exclusive: bool = false,
     allow_empty: bool = false,
     choices: Vec<str> = [],
+    /// Help shows this instead of `value_name`, as clap shows a type name for an unnamed value.
+    placeholder: str = "",
+    /// Accepts repeats. A repeated option, or a variadic positional, stores its values in order,
+    /// separated by NUL, which no argument can contain.
+    multiple: bool = false,
+    /// Takes the following word as its value even when that word starts with a hyphen.
+    allow_hyphen: bool = false,
+    /// IDs that must be given when this argument is.
+    requiring: Vec<str> = [],
+    /// IDs that cannot be given with this argument.
+    conflicts: Vec<str> = [],
+    /// Required unless the argument with this ID is given.
+    required_unless: str = "",
+    /// Required when the argument `id` has the value `value`, written `id=value`.
+    required_when: str = "",
+    /// A flag that ends parsing when it appears, as clap's version flag does.
+    immediate: bool = false,
+    /// Returns why a value is invalid, or an empty string to accept it.
+    check: Option<fn(str) -> str> = .None,
 }
 
 /// One command. List parameters and commands in the order help shows them. A flag with the ID
@@ -37,6 +56,8 @@ pub struct Tree {
     help_command: bool = true,
     /// Open every agent help page with the instruction to read the skill.
     skill: bool = false,
+    /// Reject an argument given twice unless it is `multiple`.
+    single_use: bool = false,
 }
 
 /// What an argument vector asks for.
@@ -101,7 +122,8 @@ priv fn command_line(tree: Tree, command: u64) -> str {
 }
 
 priv fn positional_label(param: TreeParam) -> str {
-    if param.required { "<${param.value_name}>" } else { "[${param.value_name}]" }
+    let many = if param.multiple { "..." } else { "" }
+    if param.required { "<${param.value_name}>$many" } else { "[${param.value_name}]$many" }
 }
 
 /// How an error names the parameter.
@@ -135,9 +157,14 @@ priv fn full_usage(tree: Tree, command: u64) -> str {
     }
     let node = tree.commands[command]
     for param in node.params {
-        if !is_positional(param) && param.id != "help" {
+        if !is_positional(param) && param.id != "help" && !param.required {
             line.push(" [OPTIONS]")
             break
+        }
+    }
+    for param in node.params {
+        if !is_positional(param) && param.required {
+            line.push(" ${param_label(param)}")
         }
     }
     for param in node.params {
@@ -151,14 +178,48 @@ priv fn full_usage(tree: Tree, command: u64) -> str {
     line
 }
 
-/// clap narrows a usage line to the arguments already given, plus every positional.
+priv fn find_id(command: TreeCommand, id: str) -> Option<u64> {
+    for index in 0..command.params.len() {
+        if command.params[index].id == id {
+            return .Some(index)
+        }
+    }
+    .None
+}
+
+/// clap names what must be given first: the required options, then what the given arguments
+/// require.
+priv fn demanded(node: TreeCommand, used: Vec<u64>) -> Vec<u64> {
+    let found = Vec.new<u64>()
+    for index in 0..node.params.len() {
+        if node.params[index].required {
+            found.push(index)
+        }
+    }
+    for index in used {
+        for id in node.params[index].requiring {
+            if find_id(node, id) is .Some(other) && !found.contains(other) {
+                found.push(other)
+            }
+        }
+    }
+    found
+}
+
+/// clap narrows a usage line to the required arguments, those already given, and every positional.
 priv fn smart_usage(tree: Tree, command: u64, used: Vec<u64>) -> str {
     if used.len() == 0 {
         return full_usage(tree, command)
     }
     let node = tree.commands[command]
     let line = command_line(tree, command)
+    let shown = demanded(node, used)
     for index in used {
+        if !shown.contains(index) {
+            shown.push(index)
+        }
+    }
+    for index in shown {
         if !is_positional(node.params[index]) {
             line.push(" ${param_label(node.params[index])}")
         }
@@ -168,7 +229,8 @@ priv fn smart_usage(tree: Tree, command: u64, used: Vec<u64>) -> str {
         if !is_positional(param) { continue }
         // clap shows an optional operand that was given as though it were required.
         if used.contains(index) {
-            line.push(" <${param.value_name}>")
+            let many = if param.multiple { "..." } else { "" }
+            line.push(" <${param.value_name}>$many")
         } else {
             line.push(" ${positional_label(param)}")
         }
@@ -343,6 +405,12 @@ priv fn check_value(param: TreeParam, value: str) fails { Rejection } {
     if value == "" && !param.allow_empty {
         fail value_required(param)
     }
+    if param.check is .Some(check) {
+        let reason = check(value)
+        if reason != "" {
+            fail rejection("invalid value '$value' for '${param_label(param)}': $reason", "", "")
+        }
+    }
     if param.choices.len() > 0 && !param.choices.contains(value) {
         let close = similar(value, param.choices.view_of())
         let tip = if close.len() > 0 { "a similar value exists: '${close[close.len() - 1]}'" } else { "" }
@@ -453,6 +521,23 @@ priv fn next_boundary(word: str, at: u64) -> u64 {
     end
 }
 
+/// Rejects a second use of an argument that takes one.
+priv fn single(tree: Tree, command: u64, index: u64, used: Vec<u64>) fails { Rejection } {
+    let param = tree.commands[command].params[index]
+    if tree.single_use && !param.multiple && used.contains(index) {
+        fail rejection("the argument '${param_label(param)}' cannot be used multiple times", "", full_usage(tree, command))
+    }
+}
+
+/// Keeps one value, or every value of a `multiple` argument.
+priv fn store(mut values: Map<str, str>, param: TreeParam, value: str) {
+    let next = value.clone()
+    if param.multiple && values.lookup(param.id.clone()) is .Some(earlier) {
+        next = "$earlier\0$value"
+    }
+    let _ = values.insert(param.id.clone(), next)
+}
+
 /// Parses one command level and everything below it.
 priv fn parse_level(tree: Tree, command: u64, args: [str], start: u64, mut values: Map<str, str>)
     -> TreeOutcome fails { Rejection }
@@ -494,18 +579,24 @@ priv fn parse_level(tree: Tree, command: u64, args: [str], start: u64, mut value
                 if param.id == "help" {
                     return .Help { command }
                 }
+                if param.immediate {
+                    values.insert(param.id.clone(), "true")
+                    return .Run { command, values: values.clone() }
+                }
+                single(tree, command, found, used)?
                 used = mark(used, found)
                 settled = mark(settled, found)
                 values.insert(param.id.clone(), "true")
                 continue
             }
             flush(mut pending, mut settled)?
+            single(tree, command, found, used)?
             let value = pair.after.clone()
             if body.contains("=") {
                 check_value(param, value)?
                 settled = mark(settled, found)
             } else {
-                if index >= args.len() || !is_value_word(args[index]) {
+                if index >= args.len() || !(param.allow_hyphen || is_value_word(args[index])) {
                     pending.push(Pending { index: found, param: param.clone(), value: "", missing: true })
                     continue
                 }
@@ -514,7 +605,7 @@ priv fn parse_level(tree: Tree, command: u64, args: [str], start: u64, mut value
                 pending.push(Pending { index: found, param: param.clone(), value: value.clone(), missing: false })
             }
             used = mark(used, found)
-            values.insert(param.id.clone(), value)
+            store(mut values, param, value)
             continue
         }
         if !literal && arg.len() > 1 && arg.starts_with("-") {
@@ -535,15 +626,21 @@ priv fn parse_level(tree: Tree, command: u64, args: [str], start: u64, mut value
                     if param.id == "help" {
                         return .Help { command }
                     }
+                    if param.immediate {
+                        values.insert(param.id.clone(), "true")
+                        return .Run { command, values: values.clone() }
+                    }
+                    single(tree, command, found, used)?
                     used = mark(used, found)
                     settled = mark(settled, found)
                     values.insert(param.id.clone(), "true")
                     continue
                 }
+                single(tree, command, found, used)?
                 let attached = arg[at..].clone()
                 let value = if attached.starts_with("=") { attached[1..].clone() } else { attached.clone() }
                 if attached == "" {
-                    if index >= args.len() || !is_value_word(args[index]) {
+                    if index >= args.len() || !(param.allow_hyphen || is_value_word(args[index])) {
                         pending.push(Pending { index: found, param: param.clone(), value: "", missing: true })
                         break
                     }
@@ -555,7 +652,7 @@ priv fn parse_level(tree: Tree, command: u64, args: [str], start: u64, mut value
                     settled = mark(settled, found)
                 }
                 used = mark(used, found)
-                values.insert(param.id.clone(), value)
+                store(mut values, param, value)
                 break
             }
             continue
@@ -573,8 +670,10 @@ priv fn parse_level(tree: Tree, command: u64, args: [str], start: u64, mut value
             flush(mut pending, mut settled)?
             pending.push(Pending { index: found, param: node.params[found].clone(), value: arg.clone(), missing: false })
             used = mark(used, found)
-            values.insert(node.params[found].id.clone(), arg.clone())
-            position += 1
+            store(mut values, node.params[found], arg.clone())
+            if !node.params[found].multiple {
+                position += 1
+            }
             continue
         }
         let named = find_child(tree, command, arg).is_some() || (command == 0 && tree.help_command && arg == "help")
@@ -593,11 +692,42 @@ priv fn parse_level(tree: Tree, command: u64, args: [str], start: u64, mut value
     }
     // A selected command has already validated itself. Its own errors come first.
     if selected.is_none() {
+        for first in 0..used.len() {
+            for second in first + 1..used.len() {
+                let a = node.params[used[first]]
+                let b = node.params[used[second]]
+                if a.conflicts.contains(b.id) || b.conflicts.contains(a.id) {
+                    let kept = Vec.new<u64>()
+                    for index in used {
+                        if index != used[second] { kept.push(index) }
+                    }
+                    fail rejection("the argument '${param_label(a)}' cannot be used with '${param_label(b)}'", "", smart_usage(tree, command, kept))
+                }
+            }
+        }
+        let absent = demanded(node, used)
+        for index in 0..node.params.len() {
+            let param = node.params[index]
+            let unless = if param.required_unless == "" { false } else {
+                !(find_id(node, param.required_unless) is .Some(other) && used.contains(other))
+            }
+            let when = if (try param.required_when.split_once("=")) is .Ok(pair) {
+                (values.lookup(pair.before.clone()) ?? "") == pair.after
+            } else { false }
+            if (unless || when) && !absent.contains(index) {
+                absent.push(index)
+            }
+        }
         let missing = Vec.new<str>()
         let wanted = used.clone()
-        for found in 0..node.params.len() {
-            if node.params[found].required && !used.contains(found) {
-                missing.push("\n  ${param_label(node.params[found])}")
+        for positional in [false, true] {
+            for found in absent {
+                let param = node.params[found]
+                if is_positional(param) != positional || used.contains(found) { continue }
+                let shown = if positional {
+                    "<${param.value_name}>${if param.multiple { "..." } else { "" }}"
+                } else { param_label(param) }
+                missing.push("\n  $shown")
                 wanted.push(found)
             }
         }
@@ -869,7 +999,7 @@ priv fn human_page(tree: Tree, command: u64, width: u64) -> str {
             "  -${param.short}"
         }
         if takes_value(param) {
-            label.push(" <${param.value_name}>")
+            label.push(" <${if param.placeholder != "" { param.placeholder.clone() } else { param.value_name.clone() }}>")
         }
         let description = "${param.help}${value_suffix(param)}"
         if param.choices.len() > 0 {
