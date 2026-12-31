@@ -291,6 +291,9 @@ priv fn usage_line(tree: Tree, command: u64, move lead: Vec<u64>, used: Vec<u64>
             line.push(" ${positional_label(param)}")
         }
     }
+    if node.command_required && visible_children(tree, command).len() > 0 {
+        line.push(" <COMMAND>")
+    }
     line
 }
 

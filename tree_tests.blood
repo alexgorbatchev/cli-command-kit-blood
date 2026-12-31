@@ -196,3 +196,10 @@ test "a repeatable operand takes command names until the next flag" {
     let .Reject { text } = aliased(["x", "--nope"]) else { assert false; return }
     assert text.contains("Usage: kit [WORD]...\n")
 }
+
+test "a narrowed usage line keeps a required subcommand" {
+    let tree = aliased_tree()
+    tree.commands[0].command_required = true
+    let .Reject { text } = parse_tree(tree, ["--plain", "--nope"].view_of()) else { assert false; return }
+    assert text.contains("Usage: kit --plain <COMMAND>\n")
+}
