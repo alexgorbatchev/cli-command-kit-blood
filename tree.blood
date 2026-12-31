@@ -93,7 +93,7 @@ priv struct Rejection { text: str }
 
 priv fn is_positional(param: TreeParam) -> bool { param.short == "" && param.long == "" }
 
-priv fn takes_value(param: TreeParam) -> bool { param.kind != "bool" }
+priv fn takes_value(param: TreeParam) -> bool { param.kind != "bool" || param.optional_value.is_some() }
 
 priv fn child_indexes(tree: Tree, parent: u64) -> Vec<u64> {
     let found = Vec.new<u64>()
@@ -284,7 +284,7 @@ priv fn usage_line(tree: Tree, command: u64, move lead: Vec<u64>, used: Vec<u64>
         let param = node.params[index]
         if !is_positional(param) { continue }
         // clap shows an optional operand that was given as though it were required.
-        if used.contains(index) {
+        if used.contains(index) && !(param.multiple && !param.required) {
             let many = if param.multiple { "..." } else { "" }
             line.push(" <${param.value_name}>$many")
         } else {
@@ -623,6 +623,9 @@ priv fn parse_level(tree: Tree, command: u64, args: [str], start: u64, mut value
     let settled = Vec.new<u64>()
     let position = 0u64
     let literal = false
+    // A repeatable operand takes the words after it, even ones that name a command, until the
+    // next flag or option.
+    let collecting = false
     let index = start
     let selected: Option<TreeOutcome> = .None
     let children = child_indexes(tree, command)
@@ -632,6 +635,9 @@ priv fn parse_level(tree: Tree, command: u64, args: [str], start: u64, mut value
         if !literal && arg == "--" {
             literal = true
             continue
+        }
+        if !literal && arg.len() > 1 && arg.starts_with("-") {
+            collecting = false
         }
         if !literal && arg.starts_with("--") {
             let body = arg[2..]
@@ -737,7 +743,7 @@ priv fn parse_level(tree: Tree, command: u64, args: [str], start: u64, mut value
             }
             continue
         }
-        if !literal && position == 0 {
+        if !literal && !collecting && position == 0 {
             if command == 0 && tree.help_command && arg == "help" {
                 return help_route(tree, 0, args[index..])?
             }
@@ -750,7 +756,11 @@ priv fn parse_level(tree: Tree, command: u64, args: [str], start: u64, mut value
             }
         }
         if positional_at(node, position) is .Some(found) {
-            flush(mut pending, mut settled)?
+            // Values of one repeatable operand are checked together, after any unknown argument.
+            if !collecting {
+                flush(mut pending, mut settled)?
+            }
+            collecting = node.params[found].multiple
             pending.push(Pending { index: found, param: node.params[found].clone(), value: arg.clone(), missing: false })
             used = mark(used, found)
             store(mut values, node.params[found], arg)
@@ -1026,6 +1036,13 @@ priv fn value_suffix(param: TreeParam) -> str {
     }
 }
 
+/// The help text followed by the closed set of values.
+priv fn described(move text: str, param: TreeParam) -> str {
+    if param.choices.len() == 0 { return text }
+    let space = if text == "" { "" } else { " " }
+    "$text$space[possible: ${std.text.join(param.choices, ", ")}]"
+}
+
 priv fn human_page(tree: Tree, command: u64, width: u64) -> str {
     let about = page_about(tree, command)
     let params = Vec.new<TreeParam>()
@@ -1046,10 +1063,7 @@ priv fn human_page(tree: Tree, command: u64, width: u64) -> str {
     let arguments = Vec.new<HelpRow>()
     for param in params {
         if !is_positional(param) || param.hidden { continue }
-        let description = param.help.clone()
-        if param.choices.len() > 0 {
-            description.push(" [possible: ${std.text.join(param.choices, ", ")}]")
-        }
+        let description = described(param.help.clone(), param)
         add_row(mut arguments, "  ${positional_label(param)}", description, "")
     }
     let commands = Vec.new<HelpRow>()
@@ -1086,10 +1100,7 @@ priv fn human_page(tree: Tree, command: u64, width: u64) -> str {
         if takes_value(param) {
             label.push(" <${if param.placeholder != "" { param.placeholder.clone() } else { param.value_name.clone() }}>")
         }
-        let description = "${param.help}${value_suffix(param)}"
-        if param.choices.len() > 0 {
-            description.push(" [possible: ${std.text.join(param.choices, ", ")}]")
-        }
+        let description = described("${param.help}${value_suffix(param)}", param)
         if param.global {
             add_row(mut global, label, description, "    ")
         } else {

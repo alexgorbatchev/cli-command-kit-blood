@@ -186,3 +186,13 @@ test "an optional value is taken only after an equals sign" {
 test "an argument without help has no colon on the agent page" {
     assert tree_help(aliased_tree(), 0, .Agent, 0).contains("args:\n  - [WORD]...\n")
 }
+
+test "a repeatable operand takes command names until the next flag" {
+    let .Run { command, values } = aliased(["x", "install", "help"]) else { assert false; return }
+    assert command == 0
+    assert values.lookup("word") == .Some("x\0install\0help")
+    let .Run { command: chosen, .. } = aliased(["x", "--plain", "install"]) else { assert false; return }
+    assert chosen == 1
+    let .Reject { text } = aliased(["x", "--nope"]) else { assert false; return }
+    assert text.contains("Usage: kit [WORD]...\n")
+}
