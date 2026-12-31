@@ -753,7 +753,7 @@ priv fn parse_level(tree: Tree, command: u64, args: [str], start: u64, mut value
             flush(mut pending, mut settled)?
             pending.push(Pending { index: found, param: node.params[found].clone(), value: arg.clone(), missing: false })
             used = mark(used, found)
-            store(mut values, node.params[found], arg.clone())
+            store(mut values, node.params[found], arg)
             if !node.params[found].multiple {
                 position += 1
             }
