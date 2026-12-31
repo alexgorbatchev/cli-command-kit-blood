@@ -182,3 +182,7 @@ test "an optional value is taken only after an equals sign" {
     let .Reject { text } = aliased(["--check=x"]) else { assert false; return }
     assert text.starts_with("error: invalid value 'x' for '--check[=<BOOL>]'")
 }
+
+test "an argument without help has no colon on the agent page" {
+    assert tree_help(aliased_tree(), 0, .Agent, 0).contains("args:\n  - [WORD]...\n")
+}

@@ -1132,7 +1132,8 @@ priv fn agent_page(tree: Tree, command: u64) -> str {
     for param in params {
         if param.hidden { continue }
         if is_positional(param) {
-            arguments.push("  - ${positional_label(param)}: ${param.help}\n")
+            let described = if param.help == "" { "" } else { ": ${param.help}" }
+            arguments.push("  - ${positional_label(param)}$described\n")
             for choice in param.choices {
                 choices.push("  - $choice\n")
             }
