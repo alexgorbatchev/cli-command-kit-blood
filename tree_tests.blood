@@ -122,7 +122,8 @@ test "a command with its own help route lists and resolves its subcommands" {
         TreeCommand { name: "lid", about: "Lid", command_required: true, help_command: true, params: [] },
         TreeCommand { name: "open", about: "Open it", parent: 1, params: [] },
     ] }
-    let .Help { command: own } = parse_tree(tree, ["lid", "help"]) else { assert false; return }
+    assert parse_tree(tree, ["lid", "help"]) is .Help { command: 1 }
+    let .Help { command: own } = parse_tree(tree, ["lid", "help", "help"]) else { assert false; return }
     assert tree_help(tree, own, .Agent, 0).starts_with("command: box lid help\n")
     assert parse_tree(tree, ["help", "lid", "help"]) is .Help { .. }
     let .Help { command } = parse_tree(tree, ["lid", "help", "open"]) else { assert false; return }

@@ -517,9 +517,6 @@ priv fn help_route(tree: Tree, start: u64, names: [str]) -> TreeOutcome fails { 
     if start != 0 && names.len() > 0 && names[0] == "help" {
         return .Help { command: 3 * count + start }
     }
-    if start != 0 && names.len() == 0 {
-        return .Help { command: 3 * count + start }
-    }
     for name in names {
         if command == 0 && name == "help" {
             command = count
