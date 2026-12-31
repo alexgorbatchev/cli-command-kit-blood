@@ -47,6 +47,8 @@ pub struct TreeCommand {
     /// The index of the parent command. The root is command 0 and is its own parent.
     parent: u64 = 0,
     params: Vec<TreeParam> = [],
+    /// Usage names the subcommand as `<COMMAND>`. The caller still shows help when it is absent.
+    command_required: bool = false,
 }
 
 /// A command tree whose help and argument errors match the clap-based Rust command kit.
@@ -157,7 +159,7 @@ priv fn full_usage(tree: Tree, command: u64) -> str {
     }
     let node = tree.commands[command]
     for param in node.params {
-        if !is_positional(param) && param.id != "help" && !param.required {
+        if !is_positional(param) && param.id != "help" && !param.immediate && !param.required {
             line.push(" [OPTIONS]")
             break
         }
@@ -173,7 +175,7 @@ priv fn full_usage(tree: Tree, command: u64) -> str {
         }
     }
     if child_indexes(tree, command).len() > 0 {
-        line.push(" [COMMAND]")
+        line.push(if node.command_required { " <COMMAND>" } else { " [COMMAND]" })
     }
     line
 }
