@@ -1,7 +1,7 @@
 namespace cli_command_kit
 
 /// Why an interactive prompt could not run.
-@derive(Show)
+@derive(Copy, Show)
 pub enum PromptError {
     NotTerminal
     Terminal

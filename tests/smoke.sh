@@ -6,7 +6,7 @@ case "${1:?Provide the built demo binary}" in
     *) demo="$PWD/$1" ;;
 esac
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/blood-kit-test.XXXXXXXX")
-trap 'rm -r -- "$scratch"' EXIT
+trap 'rm -rf -- "$scratch"' EXIT
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null
 export GIT_ALLOW_PROTOCOL=file
 export GIT_CONFIG_COUNT=1

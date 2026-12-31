@@ -35,7 +35,7 @@ smoke:
     set -euo pipefail
     mkdir -p .tmp
     scratch=$(mktemp -d .tmp/smoke.XXXXXXXX)
-    trap 'rm -r -- "$scratch"' EXIT
+    trap 'rm -rf -- "$scratch"' EXIT
     {{ blood }} --frozen build kit_demo.main -o "$scratch/notes"
     bash tests/smoke.sh "$scratch/notes"
 
