@@ -213,9 +213,25 @@ priv fn smart_usage(tree: Tree, command: u64, used: Vec<u64>) -> str {
     if used.len() == 0 {
         return full_usage(tree, command)
     }
+    usage_line(tree, command, outstanding(tree.commands[command], used), used)
+}
+
+/// The demanded arguments that are not among those given.
+priv fn outstanding(node: TreeCommand, given: Vec<u64>) -> Vec<u64> {
+    let found = Vec.new<u64>()
+    for index in demanded(node, given) {
+        if node.params[index].required || !given.contains(index) {
+            found.push(index)
+        }
+    }
+    found
+}
+
+/// Names `lead` first, then the rest of `used`, then every positional.
+priv fn usage_line(tree: Tree, command: u64, move lead: Vec<u64>, used: Vec<u64>) -> str {
     let node = tree.commands[command]
     let line = command_line(tree, command)
-    let shown = demanded(node, used)
+    let shown = move lead
     for index in used {
         if !shown.contains(index) {
             shown.push(index)
@@ -734,7 +750,7 @@ priv fn parse_level(tree: Tree, command: u64, args: [str], start: u64, mut value
             }
         }
         if missing.len() > 0 {
-            fail rejection("the following required arguments were not provided:${std.text.join(missing, "")}", "", smart_usage(tree, command, wanted))
+            fail rejection("the following required arguments were not provided:${std.text.join(missing, "")}", "", usage_line(tree, command, outstanding(node, used), wanted))
         }
     }
     for found in used {
