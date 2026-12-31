@@ -212,3 +212,7 @@ test "environment variables are listed on the root page only" {
     assert tree_help(tree, 0, .Agent, 0).contains("env:\n  - KIT_HOME: Where the kit keeps its files\nsubcommands:\n")
     assert !tree_help(tree, 1, .Human, 0).contains("KIT_HOME")
 }
+
+test "a repeated option without its value reports the value" {
+    assert diagnostic(["show", "a", "--style", "bold", "--style"]).contains("a value is required for '--style <style>'")
+}

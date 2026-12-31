@@ -681,6 +681,12 @@ priv fn parse_level(tree: Tree, command: u64, args: [str], start: u64, mut value
                 continue
             }
             flush(mut pending, mut settled)?
+            // A repeat without its value is reported as the missing value, as clap does.
+            if !body.contains("=") && param.optional_value.is_none()
+                && (index >= args.len() || !(param.allow_hyphen || is_value_word(args[index]))) {
+                pending.push(Pending { index: found, param: param.clone(), value: "", missing: true })
+                continue
+            }
             single(tree, command, found, used)?
             let value = pair.after.clone()
             if !body.contains("=") && param.optional_value is .Some(implied) {
@@ -690,10 +696,6 @@ priv fn parse_level(tree: Tree, command: u64, args: [str], start: u64, mut value
                 check_value(param, value)?
                 settled = mark(settled, found)
             } else {
-                if index >= args.len() || !(param.allow_hyphen || is_value_word(args[index])) {
-                    pending.push(Pending { index: found, param: param.clone(), value: "", missing: true })
-                    continue
-                }
                 value = args[index].clone()
                 index += 1
                 pending.push(Pending { index: found, param: param.clone(), value: value.clone(), missing: false })
@@ -730,17 +732,18 @@ priv fn parse_level(tree: Tree, command: u64, args: [str], start: u64, mut value
                     values.insert(param.id.clone(), "true")
                     continue
                 }
-                single(tree, command, found, used)?
                 let attached = arg[at..].clone()
+                if attached == "" && param.optional_value.is_none()
+                    && (index >= args.len() || !(param.allow_hyphen || is_value_word(args[index]))) {
+                    pending.push(Pending { index: found, param: param.clone(), value: "", missing: true })
+                    break
+                }
+                single(tree, command, found, used)?
                 let value = if attached.starts_with("=") { attached[1..].clone() } else { attached.clone() }
                 if attached == "" && param.optional_value is .Some(implied) {
                     value = implied.clone()
                     settled = mark(settled, found)
                 } else if attached == "" {
-                    if index >= args.len() || !(param.allow_hyphen || is_value_word(args[index])) {
-                        pending.push(Pending { index: found, param: param.clone(), value: "", missing: true })
-                        break
-                    }
                     value = args[index].clone()
                     index += 1
                     pending.push(Pending { index: found, param: param.clone(), value: value.clone(), missing: false })
