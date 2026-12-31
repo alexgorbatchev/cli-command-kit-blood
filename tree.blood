@@ -65,6 +65,12 @@ pub struct TreeCommand {
     aliases: Vec<str> = [],
 }
 
+/// An environment variable listed on the root help page.
+pub struct TreeEnv {
+    name: str,
+    description: str,
+}
+
 /// A command tree whose help and argument errors match the clap-based Rust command kit.
 pub struct Tree {
     commands: Vec<TreeCommand>,
@@ -74,6 +80,8 @@ pub struct Tree {
     skill: bool = false,
     /// Reject an argument given twice unless it is `multiple`.
     single_use: bool = false,
+    /// Listed on the root help page in the order given. The Rust kit orders them by name.
+    env: Vec<TreeEnv> = [],
 }
 
 /// What an argument vector asks for.
@@ -1082,12 +1090,20 @@ priv fn human_page(tree: Tree, command: u64, width: u64) -> str {
         add_row(mut commands, "$prefix$branch${entry.label}", entry.summary, rail)
         rails.push(rail)
     }
+    let variables = Vec.new<HelpRow>()
+    if command == 0 {
+        for variable in tree.env {
+            add_row(mut variables, "  ${variable.name}", variable.description, "")
+        }
+    }
     let column = widest(arguments)
     if widest(commands) > column { column = widest(commands) }
+    if widest(variables) > column { column = widest(variables) }
     if column < 20 { column = 20 }
     column += 2
     append_block(mut out, "Arguments", arguments, column, width)
     append_block(mut out, "Available Commands", commands, column, width)
+    append_block(mut out, "Environment Variables", variables, column, width)
 
     let local = Vec.new<HelpRow>()
     let global = Vec.new<HelpRow>()
@@ -1165,6 +1181,12 @@ priv fn agent_page(tree: Tree, command: u64) -> str {
     }
     if arguments != "" { out.push("args:\n$arguments") }
     if choices != "" { out.push("valid_args:\n$choices") }
+    if command == 0 && tree.env.len() > 0 {
+        out.push("env:\n")
+        for variable in tree.env {
+            out.push("  - ${variable.name}: ${variable.description}\n")
+        }
+    }
     let commands = page_entries(tree, command)
     if commands.len() > 0 {
         out.push("subcommands:\n")

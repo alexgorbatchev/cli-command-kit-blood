@@ -204,3 +204,11 @@ test "a narrowed usage line keeps a required subcommand" {
     let .Reject { text } = parse_tree(tree, args.view_of()) else { assert false; return }
     assert text.contains("Usage: kit --plain [WORD]... <COMMAND>\n")
 }
+
+test "environment variables are listed on the root page only" {
+    let tree = aliased_tree()
+    tree.env = [TreeEnv { name: "KIT_HOME", description: "Where the kit keeps its files" }]
+    assert tree_help(tree, 0, .Human, 0).contains("\nEnvironment Variables:\n  KIT_HOME ")
+    assert tree_help(tree, 0, .Agent, 0).contains("env:\n  - KIT_HOME: Where the kit keeps its files\nsubcommands:\n")
+    assert !tree_help(tree, 1, .Human, 0).contains("KIT_HOME")
+}
