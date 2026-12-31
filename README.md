@@ -54,6 +54,10 @@ Command 0 is the root and `parent` defaults to it. List every parameter a comman
 
 Arguments can also repeat (`multiple`), require or exclude other arguments (`requiring`, `conflicts`, `required_unless`, `required_when`), validate their value (`check`), and accept values that start with a hyphen (`allow_hyphen`). `Tree.single_use` rejects a repeated argument, as clap does by default. Commands and long options take `aliases`, either can be `hidden` from help, and an `optional_value` option reads its value only from `--name=value`. `Tree.env` lists environment variables on the root page.
 
+## Interactive prompts
+
+`select(prompt, items, initial, check)` draws an arrow-key menu on standard error, the way dialoguer's plain theme does, and returns the chosen index or `.None` for Escape and `q`. `confirm(prompt, fallback, check)` asks a `[Y/n]` question answered by one key. Both need a terminal on standard input and standard error, use `/bin/stty` (POSIX only), keep signals enabled, and run `check` about ten times a second so a caller can cancel.
+
 ## Development
 
 Run `just setup` and `just check` with Blood 0.0.26 on `PATH`, or set `BLOOD_BIN` to its executable. The smoke suite builds the demo and tests the skill installer against an isolated local Git fixture.

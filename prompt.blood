@@ -1,0 +1,225 @@
+namespace cli_command_kit
+
+/// Why an interactive prompt could not run.
+@derive(Show)
+pub enum PromptError {
+    NotTerminal
+    Terminal
+}
+
+priv struct Screen {
+    saved: str,
+    rows: u64,
+    columns: u64,
+}
+
+@derive(Copy)
+priv enum Key {
+    Up
+    Down
+    Left
+    Right
+    Enter
+    Space
+    Escape
+    Yes
+    No
+}
+
+/// An arrow-key menu on standard error. Arrows, Tab and `hjkl` move, Enter or Space
+/// chooses, and Escape or `q` returns `.None`. `check` runs while waiting for a key.
+pub fn select(prompt: str, items: Vec<str>, initial: u64, check: () -> () from { check } fails E) -> Option<u64>
+    needs { std.sys.Process, std.sys.Stdio } fails { E, PromptError, std.sys.IoError } {
+    if items.is_empty() { return .None }
+    let screen = enter_screen()?
+    defer leave_screen(screen.saved)
+    show("\x1b[?25l")?
+    let capacity = std.num.max(screen.rows, 3) - 2
+    let pages = (items.len() + capacity - 1) / capacity
+    let selected = std.num.min(initial, items.len() - 1)
+    let page = selected / capacity
+    let pending: Vec<Key> = []
+    let prompted = false
+    loop {
+        if pages > 1 {
+            show("$prompt: [Page ${page + 1}/$pages] \n")?
+        } else if !prompted {
+            show("$prompt:\n")?
+        }
+        prompted = true
+        let height = 0u64
+        for index in page * capacity..std.num.min(items.len(), (page + 1) * capacity) {
+            let marker = if index == selected { ">" } else { " " }
+            let line = "$marker ${items[index]}"
+            height += rows_used(line, screen.columns)
+            show("$line\n")?
+        }
+        let key = next_key(mut pending) { check()? }?
+        let shown = height + if pages > 1 { 1u64 } else { 0 }
+        match key {
+            .Down => { selected = (selected + 1) % items.len(); page = selected / capacity },
+            .Up => { selected = (selected + items.len() - 1) % items.len(); page = selected / capacity },
+            .Right => if pages > 1 { page = (page + 1) % pages; selected = page * capacity },
+            .Left => if pages > 1 { page = (page + pages - 1) % pages; selected = page * capacity },
+            .Enter | .Space => {
+                clear_lines(shown + if pages > 1 { 0u64 } else { 1 })?
+                show("$prompt: ${items[selected]}\n")?
+                return .Some(selected)
+            },
+            .Escape => {
+                clear_lines(shown + if pages > 1 { 0u64 } else { 1 })?
+                return .None
+            },
+            .Yes | .No => {},
+        }
+        clear_lines(shown)?
+    }
+    .None
+}
+
+/// A `[Y/n]` question on standard error, answered by one key. Enter takes `fallback`.
+pub fn confirm(prompt: str, fallback: bool, check: () -> () from { check } fails E) -> bool
+    needs { std.sys.Process, std.sys.Stdio } fails { E, PromptError, std.sys.IoError } {
+    let screen = enter_screen()?
+    defer leave_screen(screen.saved)
+    let hint = if fallback { "[Y/n]" } else { "[y/N]" }
+    show("$prompt $hint \x1b[?25l")?
+    let pending: Vec<Key> = []
+    let answer = fallback
+    loop {
+        let key = next_key(mut pending) { check()? }?
+        match key {
+            .Yes => { answer = true; break },
+            .No => { answer = false; break },
+            .Enter => break,
+            _ => {},
+        }
+    }
+    show("\r\x1b[2K$prompt ${if answer { "yes" } else { "no" }}\n")?
+    answer
+}
+
+priv fn show(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_err_bytes(std.bytes.of_str(text).view_of())?
+}
+
+priv fn rows_used(line: str, columns: u64) -> u64 {
+    let width = 0u64
+    for _ in line.chars() { width += 1 }
+    if columns == 0 || width <= columns { 1 } else { (width + columns - 1) / columns }
+}
+
+priv fn clear_lines(count: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if count == 0 { return }
+    show("\x1b[${count}A")?
+    for _ in 0u64..count { show("\r\x1b[2K\x1b[1B")? }
+    show("\x1b[${count}A")?
+}
+
+priv fn stty(args: Vec<str>) -> str needs { std.sys.Process } fails { PromptError } {
+    let output = try {
+        let command = std.sys.command("/bin/stty")
+        for arg in args { command.args.push(arg.clone()) }
+        let child = std.sys.spawn_io(command, std.sys.SpawnOptions {
+            stdin: .Inherit, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: true,
+        })?
+        defer std.sys.IoChild.abort(move child)
+        let stdout = std.bytes.Bytes.new()
+        while child.read_stdout_within(mut stdout, 2000000000)? > 0 {}
+        let status = child.wait_within(2000000000)?
+        if !(status is .Some(.Code { code: 0 })) { fail PromptError.Terminal }
+        std.text.from_utf8_lossy(stdout.view_of()).trim().clone()
+    } catch {
+        std.sys.IoError { .. } => fail PromptError.Terminal,
+        PromptError.Terminal => fail PromptError.Terminal,
+        PromptError.NotTerminal => fail PromptError.NotTerminal,
+    }
+    move output
+}
+
+/// Switches the terminal to unbuffered, silent input. Signals keep working.
+priv fn enter_screen() -> Screen needs { std.sys.Process, std.sys.Stdio } fails { PromptError } {
+    if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(2) { fail PromptError.NotTerminal }
+    let saved = stty(["-g"])?
+    let size = stty(["size"])?.split(" ")
+    let rows = parse_count(size.get_cloned(0) ?? "", 24)
+    let columns = parse_count(size.get_cloned(1) ?? "", 80)
+    // A read returns after a tenth of a second without input, so the caller can be cancelled.
+    let _ = stty(["-icanon", "-echo", "min", "0", "time", "1"])?
+    Screen { saved: move saved, rows, columns }
+}
+
+priv fn parse_count(raw: str, fallback: u64) -> u64 {
+    let value = try { std.num.parse_u64(raw)? } catch { std.Malformed { .. } | std.Overflow => 0u64 }
+    if value == 0 { fallback } else { value }
+}
+
+priv fn leave_screen(saved: str) needs { std.sys.Process, std.sys.Stdio } {
+    // Restoring is best effort: the prompt's own result matters more.
+    try { show("\x1b[?25h")? } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("WARN: could not restore the cursor"),
+    }
+    try { let _ = stty([saved.clone()])? } catch {
+        PromptError.Terminal | PromptError.NotTerminal => std.sys.Stdio.eprintln("WARN: could not restore the terminal"),
+    }
+}
+
+priv fn next_key(mut pending: Vec<Key>, check: () -> () from { check } fails E) -> Key
+    needs { std.sys.Stdio } fails { E, std.sys.IoError } {
+    while pending.is_empty() {
+        check()?
+        let input = std.bytes.Bytes.new()
+        if std.sys.Stdio.read_in(mut input)? == 0 { continue }
+        decode(input.view_of(), mut pending)
+    }
+    let key = pending[0]
+    let rest: Vec<Key> = []
+    for index in 1u64..pending.len() { rest.push(pending[index]) }
+    pending = move rest
+    key
+}
+
+priv fn decode(bytes: [u8], mut keys: Vec<Key>) {
+    let at = 0u64
+    while at < bytes.len {
+        let byte = bytes[at]
+        if byte == 27 && at + 2 < bytes.len && (bytes[at + 1] == '[' || bytes[at + 1] == 'O') {
+            let code = bytes[at + 2]
+            if code == 'A' || code == 'Z' { keys.push(.Up) }
+            else if code == 'B' { keys.push(.Down) }
+            else if code == 'C' { keys.push(.Right) }
+            else if code == 'D' { keys.push(.Left) }
+            at += 3
+            continue
+        }
+        if byte == 27 || byte == 'q' { keys.push(.Escape) }
+        else if byte == 'k' { keys.push(.Up) }
+        else if byte == 'j' || byte == 9 { keys.push(.Down) }
+        else if byte == 'h' { keys.push(.Left) }
+        else if byte == 'l' { keys.push(.Right) }
+        else if byte == 10 || byte == 13 { keys.push(.Enter) }
+        else if byte == ' ' { keys.push(.Space) }
+        else if byte == 'y' || byte == 'Y' { keys.push(.Yes) }
+        else if byte == 'n' || byte == 'N' { keys.push(.No) }
+        at += 1
+    }
+}
+
+test "key bytes decode as the released menu reads them" {
+    let keys: Vec<Key> = []
+    decode(std.bytes.of_str("\x1b[A\x1b[B\x1b[Z\tjk\r q").view_of(), mut keys)
+    let seen: Vec<str> = []
+    for key in keys {
+        seen.push(match key {
+            .Up => "up", .Down => "down", .Left => "left", .Right => "right", .Enter => "enter",
+            .Space => "space", .Escape => "escape", .Yes => "yes", .No => "no",
+        })
+    }
+    assert seen == ["up", "down", "up", "down", "down", "up", "enter", "space", "escape"]
+}
+
+test "a wrapped line occupies every row it covers" {
+    assert rows_used("abc", 80) == 1
+    assert rows_used("abcdef", 3) == 2
+    assert rows_used("abcdefg", 3) == 3
+}
