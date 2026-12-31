@@ -131,3 +131,54 @@ test "a command with its own help route lists and resolves its subcommands" {
     let .Reject { text } = parse_tree(tree, ["lid", "help", "nope"]) else { assert false; return }
     assert text == "error: unrecognized subcommand 'nope'\n\nUsage: box lid <COMMAND>\n\nFor more information, try '--help'.\n"
 }
+
+priv fn aliased(args: Vec<str>) -> TreeOutcome { parse_tree(aliased_tree(), args.view_of()) }
+
+priv fn accepted(args: Vec<str>) -> bool {
+    match aliased(args) {
+        .Reject { .. } => false,
+        _ => true,
+    }
+}
+
+priv fn aliased_tree() -> Tree {
+    Tree {
+        commands: [
+            TreeCommand { name: "kit", about: "Kit", params: [
+                TreeParam { id: "word", value_name: "WORD", kind: "value", multiple: true },
+                TreeParam { id: "plain", long: "plain", help: "Plain", aliases: ["no-color"] },
+                TreeParam { id: "secret", long: "secret", hidden: true },
+                TreeParam { id: "check", long: "check", value_name: "BOOL", kind: "bool-value", help: "Check", choices: ["true", "false"], optional_value: .Some("true") },
+                TreeParam { id: "help", short: "h", long: "help", help: "Print help" },
+            ] },
+            TreeCommand { name: "install", about: "Install", aliases: ["add"] },
+            TreeCommand { name: "legacy", about: "Legacy", hidden: true },
+        ],
+        single_use: true,
+    }
+}
+
+test "aliases select and hidden entries stay out of help" {
+    assert accepted(["add"])
+    assert accepted(["legacy"])
+    assert accepted(["help", "add"])
+    let listed = tree_help(aliased_tree(), 0, .Human, 0)
+    assert listed.contains("╰─ install")
+    assert !listed.contains("legacy")
+    assert !listed.contains("secret")
+    assert !listed.contains("no-color")
+    assert !tree_help(aliased_tree(), 0, .Agent, 0).contains("secret")
+    let .Run { values, .. } = aliased(["--no-color", "--secret"]) else { assert false; return }
+    assert values.contains("plain")
+    assert values.contains("secret")
+}
+
+test "an optional value is taken only after an equals sign" {
+    let .Run { values, .. } = aliased(["--check", "false"]) else { assert false; return }
+    assert values.lookup("check") == .Some("true")
+    assert values.lookup("word") == .Some("false")
+    let .Run { values: given, .. } = aliased(["--check=false"]) else { assert false; return }
+    assert given.lookup("check") == .Some("false")
+    let .Reject { text } = aliased(["--check=x"]) else { assert false; return }
+    assert text.starts_with("error: invalid value 'x' for '--check[=<BOOL>]'")
+}

@@ -36,6 +36,13 @@ pub struct TreeParam {
     immediate: bool = false,
     /// Returns why a value is invalid, or an empty string to accept it.
     check: Option<fn(str) -> str> = .None,
+    /// Left out of help. It still parses and can be suggested.
+    hidden: bool = false,
+    /// Other long names, which help does not list.
+    aliases: Vec<str> = [],
+    /// The option's value is given only as `--name=value`. Without `=` it takes this value, and
+    /// the next word is a separate argument.
+    optional_value: Option<str> = .None,
 }
 
 /// One command. List parameters and commands in the order help shows them. A flag with the ID
@@ -52,6 +59,10 @@ pub struct TreeCommand {
     /// Accept `help [COMMAND]` below this command, as clap does for every command with
     /// subcommands. The root uses `Tree.help_command`.
     help_command: bool = false,
+    /// Left out of its parent's command list. It still runs and has a help page.
+    hidden: bool = false,
+    /// Other names that select this command.
+    aliases: Vec<str> = [],
 }
 
 /// A command tree whose help and argument errors match the clap-based Rust command kit.
@@ -94,9 +105,20 @@ priv fn child_indexes(tree: Tree, parent: u64) -> Vec<u64> {
     found
 }
 
+priv fn visible_children(tree: Tree, parent: u64) -> Vec<u64> {
+    let found = Vec.new<u64>()
+    for index in child_indexes(tree, parent) {
+        if !tree.commands[index].hidden {
+            found.push(index)
+        }
+    }
+    found
+}
+
 priv fn find_child(tree: Tree, parent: u64, name: str) -> Option<u64> {
     for index in 1..tree.commands.len() {
-        if tree.commands[index].parent == parent && tree.commands[index].name == name {
+        if tree.commands[index].parent == parent
+            && (tree.commands[index].name == name || tree.commands[index].aliases.contains(name)) {
             return .Some(index)
         }
     }
@@ -140,7 +162,13 @@ priv fn param_label(param: TreeParam) -> str {
         return positional_label(param)
     }
     let label = if param.long != "" { "--${param.long}" } else { "-${param.short}" }
-    if takes_value(param) { "$label <${param.value_name}>" } else { label }
+    if !takes_value(param) {
+        label
+    } else if param.optional_value.is_some() {
+        "$label[=<${param.value_name}>]"
+    } else {
+        "$label <${param.value_name}>"
+    }
 }
 
 priv fn command_label(command: TreeCommand) -> str {
@@ -162,14 +190,14 @@ priv fn full_usage(tree: Tree, command: u64) -> str {
     }
     if command >= count {
         let target = command - count
-        if target < count && (target == 0 || child_indexes(tree, target).len() > 0) {
+        if target < count && (target == 0 || visible_children(tree, target).len() > 0) {
             line.push(" [COMMAND]")
         }
         return line
     }
     let node = tree.commands[command]
     for param in node.params {
-        if !is_positional(param) && param.id != "help" && !param.immediate && !param.required {
+        if !is_positional(param) && param.id != "help" && !param.immediate && !param.required && !param.hidden {
             line.push(" [OPTIONS]")
             break
         }
@@ -184,7 +212,7 @@ priv fn full_usage(tree: Tree, command: u64) -> str {
             line.push(" ${positional_label(param)}")
         }
     }
-    if child_indexes(tree, command).len() > 0 {
+    if visible_children(tree, command).len() > 0 {
         line.push(if node.command_required { " <COMMAND>" } else { " [COMMAND]" })
     }
     line
@@ -350,6 +378,9 @@ priv fn unrecognized(tree: Tree, command: u64, word: str, suggest: bool) -> Reje
     if suggest {
         for child in child_indexes(tree, command) {
             candidates.push(tree.commands[child].name.clone())
+            for alias in tree.commands[child].aliases {
+                candidates.push(alias.clone())
+            }
         }
         if command == 0 && tree.help_command {
             candidates.push("help")
@@ -371,6 +402,9 @@ priv fn long_names(command: TreeCommand) -> Vec<str> {
         if param.long != "" {
             names.push(param.long.clone())
         }
+        for alias in param.aliases {
+            names.push(alias.clone())
+        }
     }
     names
 }
@@ -391,7 +425,7 @@ priv fn unknown_long(tree: Tree, command: u64, name: str, used: Vec<u64>, remain
         let best = close[close.len() - 1]
         let suggested = used.clone()
         for index in 0..node.params.len() {
-            if node.params[index].long == best && !suggested.contains(index) {
+            if (node.params[index].long == best || node.params[index].aliases.contains(best)) && !suggested.contains(index) {
                 suggested.push(index)
             }
         }
@@ -460,7 +494,8 @@ priv fn mark(used: Vec<u64>, index: u64) -> Vec<u64> {
 
 priv fn find_long(command: TreeCommand, name: str) -> Option<u64> {
     for index in 0..command.params.len() {
-        if command.params[index].long != "" && command.params[index].long == name {
+        if (command.params[index].long != "" && command.params[index].long == name)
+            || command.params[index].aliases.contains(name) {
             return .Some(index)
         }
     }
@@ -631,7 +666,10 @@ priv fn parse_level(tree: Tree, command: u64, args: [str], start: u64, mut value
             flush(mut pending, mut settled)?
             single(tree, command, found, used)?
             let value = pair.after.clone()
-            if body.contains("=") {
+            if !body.contains("=") && param.optional_value is .Some(implied) {
+                value = implied.clone()
+                settled = mark(settled, found)
+            } else if body.contains("=") {
                 check_value(param, value)?
                 settled = mark(settled, found)
             } else {
@@ -678,7 +716,10 @@ priv fn parse_level(tree: Tree, command: u64, args: [str], start: u64, mut value
                 single(tree, command, found, used)?
                 let attached = arg[at..].clone()
                 let value = if attached.starts_with("=") { attached[1..].clone() } else { attached.clone() }
-                if attached == "" {
+                if attached == "" && param.optional_value is .Some(implied) {
+                    value = implied.clone()
+                    settled = mark(settled, found)
+                } else if attached == "" {
                     if index >= args.len() || !(param.allow_hyphen || is_value_word(args[index])) {
                         pending.push(Pending { index: found, param: param.clone(), value: "", missing: true })
                         break
@@ -932,7 +973,7 @@ priv struct TreeEntry {
 /// The commands below `command` in display order. The `help` page repeats the root's commands
 /// without their arguments and adds itself.
 priv fn entries(tree: Tree, command: u64, depth: u64, bare: bool, with_help: bool, mut out: Vec<TreeEntry>) {
-    let children = child_indexes(tree, command)
+    let children = visible_children(tree, command)
     for at in 0..children.len() {
         let node = tree.commands[children[at]]
         out.push(TreeEntry {
@@ -1004,7 +1045,7 @@ priv fn human_page(tree: Tree, command: u64, width: u64) -> str {
 
     let arguments = Vec.new<HelpRow>()
     for param in params {
-        if !is_positional(param) { continue }
+        if !is_positional(param) || param.hidden { continue }
         let description = param.help.clone()
         if param.choices.len() > 0 {
             description.push(" [possible: ${std.text.join(param.choices, ", ")}]")
@@ -1034,7 +1075,7 @@ priv fn human_page(tree: Tree, command: u64, width: u64) -> str {
     let local = Vec.new<HelpRow>()
     let global = Vec.new<HelpRow>()
     for param in params {
-        if is_positional(param) { continue }
+        if is_positional(param) || param.hidden { continue }
         let label = if param.short != "" && param.long != "" {
             "  -${param.short}, --${param.long}"
         } else if param.long != "" {
@@ -1089,6 +1130,7 @@ priv fn agent_page(tree: Tree, command: u64) -> str {
     let choices = ""
     let flags = ""
     for param in params {
+        if param.hidden { continue }
         if is_positional(param) {
             arguments.push("  - ${positional_label(param)}: ${param.help}\n")
             for choice in param.choices {
