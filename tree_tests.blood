@@ -115,3 +115,18 @@ test "requirements and conflicts are named as clap names them" {
     assert refusal(["a", "--plain", "--sign"]).starts_with("error: the argument '--plain' cannot be used with '--sign'\n")
     assert refusal(["a", "--level", "2"]).starts_with("error: invalid value '2' for '--level <level>': not one\n")
 }
+
+test "a command with its own help route lists and resolves its subcommands" {
+    let tree = Tree { commands: [
+        TreeCommand { name: "box", about: "Box", params: [] },
+        TreeCommand { name: "lid", about: "Lid", command_required: true, help_command: true, params: [] },
+        TreeCommand { name: "open", about: "Open it", parent: 1, params: [] },
+    ] }
+    let .Help { command: own } = parse_tree(tree, ["lid", "help"]) else { assert false; return }
+    assert tree_help(tree, own, .Agent, 0).starts_with("command: box lid help\n")
+    assert parse_tree(tree, ["help", "lid", "help"]) is .Help { .. }
+    let .Help { command } = parse_tree(tree, ["lid", "help", "open"]) else { assert false; return }
+    assert command == 2
+    let .Reject { text } = parse_tree(tree, ["lid", "help", "nope"]) else { assert false; return }
+    assert text == "error: unrecognized subcommand 'nope'\n\nUsage: box lid <COMMAND>\n\nFor more information, try '--help'.\n"
+}

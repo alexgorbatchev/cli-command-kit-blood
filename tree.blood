@@ -49,6 +49,9 @@ pub struct TreeCommand {
     params: Vec<TreeParam> = [],
     /// Usage names the subcommand as `<COMMAND>`. The caller still shows help when it is absent.
     command_required: bool = false,
+    /// Accept `help [COMMAND]` below this command, as clap does for every command with
+    /// subcommands. The root uses `Tree.help_command`.
+    help_command: bool = false,
 }
 
 /// A command tree whose help and argument errors match the clap-based Rust command kit.
@@ -67,7 +70,7 @@ pub struct Tree {
 /// A help command below `Tree.commands.len()` is that command's page. From that length upwards
 /// it is a page of the built-in `help` command: the length itself is `help`, the length plus a
 /// command index is `help <command>` as `help help <command>` shows it, and twice the length is
-/// `help help`.
+/// `help help`. Three times the length plus a command index is that command's own `help` page.
 pub enum TreeOutcome {
     Run { command: u64, values: Map<str, str> },
     Help { command: u64 },
@@ -102,6 +105,9 @@ priv fn find_child(tree: Tree, parent: u64, name: str) -> Option<u64> {
 
 priv fn command_line(tree: Tree, command: u64) -> str {
     let count = tree.commands.len()
+    if command >= 3 * count {
+        return "${command_line(tree, command - 3 * count)} help"
+    }
     let names = Vec.new<str>()
     let at = command
     let prefix = tree.commands[0].name.clone()
@@ -150,6 +156,10 @@ priv fn command_label(command: TreeCommand) -> str {
 priv fn full_usage(tree: Tree, command: u64) -> str {
     let line = command_line(tree, command)
     let count = tree.commands.len()
+    if command >= 3 * count {
+        line.push(" [COMMAND]")
+        return line
+    }
     if command >= count {
         let target = command - count
         if target < count && (target == 0 || child_indexes(tree, target).len() > 0) {
@@ -500,20 +510,34 @@ priv fn flush(mut pending: Vec<Pending>, mut settled: Vec<u64>) fails { Rejectio
 priv fn is_value_word(word: str) -> bool { word == "-" || !word.starts_with("-") }
 
 /// Walks `help a b` from the root.
-priv fn help_route(tree: Tree, names: [str]) -> TreeOutcome fails { Rejection } {
+priv fn help_route(tree: Tree, start: u64, names: [str]) -> TreeOutcome fails { Rejection } {
     let count = tree.commands.len()
-    let command = 0u64
+    let command = start
+    // A command's own `help` page lists itself, so `help help` stays on it.
+    if start != 0 && names.len() > 0 && names[0] == "help" {
+        return .Help { command: 3 * count + start }
+    }
+    if start != 0 && names.len() == 0 {
+        return .Help { command: 3 * count + start }
+    }
     for name in names {
         if command == 0 && name == "help" {
             command = count
             continue
         }
         if command < count {
+            if name == "help" && tree.commands[command].help_command {
+                command = 3 * count + command
+                continue
+            }
             let .Some(child) = find_child(tree, command, name) else {
                 fail unrecognized(tree, command, name, false)
             }
             command = child
             continue
+        }
+        if command >= 3 * count {
+            fail unrecognized(tree, command - 3 * count, name, false)
         }
         // Below `help`, clap offers a bare copy of the tree that includes `help` itself.
         if command == count && name == "help" {
@@ -677,7 +701,10 @@ priv fn parse_level(tree: Tree, command: u64, args: [str], start: u64, mut value
         }
         if !literal && position == 0 {
             if command == 0 && tree.help_command && arg == "help" {
-                return help_route(tree, args[index..])?
+                return help_route(tree, 0, args[index..])?
+            }
+            if node.help_command && arg == "help" {
+                return help_route(tree, command, args[index..])?
             }
             if find_child(tree, command, arg) is .Some(child) {
                 selected = .Some(parse_level(tree, child, args, index, mut values)?)
@@ -930,7 +957,9 @@ priv fn help_about() -> str { "Print this message or the help of the given subco
 priv fn page_entries(tree: Tree, command: u64) -> Vec<TreeEntry> {
     let found = Vec.new<TreeEntry>()
     let count = tree.commands.len()
-    if command < count {
+    if command >= 3 * count {
+        entries(tree, command - 3 * count, 0, true, true, mut found)
+    } else if command < count {
         entries(tree, command, 0, false, false, mut found)
     } else if command == count {
         entries(tree, 0, 0, true, true, mut found)
@@ -946,7 +975,7 @@ priv fn page_about(tree: Tree, command: u64) -> str {
     if command < count {
         return tree.commands[command].about.clone()
     }
-    if command == count || command == 2 * count {
+    if command == count || command == 2 * count || command >= 3 * count {
         return help_about()
     }
     tree.commands[command - count].about.clone()
