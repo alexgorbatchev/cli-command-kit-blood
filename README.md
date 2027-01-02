@@ -4,7 +4,7 @@ Add shared help, shell completion, agent output, and skill installation to a nat
 
 ## Add the package
 
-Use Blood 0.0.28 and the full commit SHA of the revision to deploy. Add this dependency to your `package.blood` and run `blood pkg lock`.
+Use Blood 0.0.30 and the full commit SHA of the revision to deploy. Add this dependency to your `package.blood` and run `blood pkg lock`.
 
 ```blood
 Dep {
@@ -60,7 +60,7 @@ Arguments can also repeat (`multiple`), require or exclude other arguments (`req
 
 ## Development
 
-Run `just setup` and `just check` with Blood 0.0.28 on `PATH`, or set `BLOOD_BIN` to its executable. The smoke suite builds the demo and tests the skill installer against an isolated local Git fixture.
+Run `just setup` and `just check` with Blood 0.0.30 on `PATH`, or set `BLOOD_BIN` to its executable. The smoke suite builds the demo and tests the skill installer against an isolated local Git fixture.
 
 ## Attribution
 
